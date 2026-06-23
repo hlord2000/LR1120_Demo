@@ -1,0 +1,2673 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Mon, 22 Jun 2026 00:00:00 -0400
+Subject: [PATCH] drivers: lora: lr11xx: add LR1120 raw GNSS geolocation API
+
+Port the Semtech LR11xx GNSS/geolocation command surface used by the USP
+geolocation flow into the native LR11xx driver.
+
+The LR1120 GNSS block returns Semtech raw solver/status payloads rather
+than local fixes or NMEA sentences, so expose this as an LR11xx-specific
+raw geolocation API. Add an LR11xx MFD helper so GNSS can be represented
+as a child function of the shared LR11xx radio while keeping the existing
+native LoRa driver parent path intact.
+
+Signed-off-by: Codex <codex@local>
+---
+diff --git a/drivers/lora/native/lr11xx/lr11xx_gnss.c b/drivers/lora/native/lr11xx/lr11xx_gnss.c
+new file mode 100644
+index 00000000000..b730790a457
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx_gnss.c
+@@ -0,0 +1,1877 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <zephyr/drivers/lora/lr11xx_gnss.h>
++#include <zephyr/drivers/mfd/lr11xx.h>
++#include <zephyr/sys/atomic.h>
++#include <zephyr/sys/byteorder.h>
++
++#include "lr11xx.h"
++
++#define LR11XX_GNSS_READ_RSSI_TEST              0x0222
++#define LR11XX_GNSS_SET_CONSTELLATION          0x0400
++#define LR11XX_GNSS_READ_CONSTELLATION         0x0401
++#define LR11XX_GNSS_SET_ALMANAC_UPDATE         0x0402
++#define LR11XX_GNSS_READ_ALMANAC_UPDATE        0x0403
++#define LR11XX_GNSS_SET_FREQ_SEARCH_SPACE      0x0404
++#define LR11XX_GNSS_READ_FREQ_SEARCH_SPACE     0x0405
++#define LR11XX_GNSS_READ_FW_VERSION            0x0406
++#define LR11XX_GNSS_READ_SUPPORTED_CONST       0x0407
++#define LR11XX_GNSS_SET_SCAN_MODE              0x0408
++#define LR11XX_GNSS_SCAN                       0x040b
++#define LR11XX_GNSS_SCAN_GET_RES_SIZE          0x040c
++#define LR11XX_GNSS_SCAN_READ_RES              0x040d
++#define LR11XX_GNSS_ALMANAC_UPDATE             0x040e
++#define LR11XX_GNSS_SET_ASSISTANCE_POSITION    0x0410
++#define LR11XX_GNSS_READ_ASSISTANCE_POSITION   0x0411
++#define LR11XX_GNSS_PUSH_SOLVER_MSG            0x0414
++#define LR11XX_GNSS_PUSH_DMC_MSG               0x0415
++#define LR11XX_GNSS_GET_CONTEXT_STATUS         0x0416
++#define LR11XX_GNSS_GET_NB_SATELLITES          0x0417
++#define LR11XX_GNSS_GET_SATELLITES             0x0418
++#define LR11XX_GNSS_READ_ALMANAC_PER_SATELLITE 0x041a
++#define LR11XX_GNSS_GET_SV_VISIBLE             0x041f
++#define LR11XX_GNSS_GET_SV_VISIBLE_DOPPLER     0x0420
++#define LR11XX_GNSS_READ_LAST_SCAN_MODE        0x0426
++#define LR11XX_GNSS_FETCH_TIME                 0x0432
++#define LR11XX_GNSS_READ_TIME                  0x0434
++#define LR11XX_GNSS_RESET_TIME                 0x0435
++#define LR11XX_GNSS_RESET_POSITION             0x0437
++#define LR11XX_GNSS_READ_WEEK_NUMBER_ROLLOVER  0x0438
++#define LR11XX_GNSS_READ_DEMOD_STATUS          0x0439
++#define LR11XX_GNSS_READ_CUMULATIVE_TIMING     0x044a
++#define LR11XX_GNSS_SET_TIME                   0x044b
++#define LR11XX_GNSS_CONFIG_DELAY_RESET_AP      0x044d
++#define LR11XX_GNSS_READ_DOPPLER_SOLVER_RESULT 0x044f
++#define LR11XX_GNSS_READ_DELAY_RESET_AP        0x0453
++#define LR11XX_GNSS_ALMANAC_UPDATE_FROM_SAT    0x0454
++#define LR11XX_GNSS_READ_KEEP_SYNC_STATUS      0x0456
++#define LR11XX_GNSS_READ_ALMANAC_STATUS        0x0457
++#define LR11XX_GNSS_CONFIG_ALMANAC_UPDATE_PERIOD 0x0463
++#define LR11XX_GNSS_READ_ALMANAC_UPDATE_PERIOD   0x0464
++#define LR11XX_GNSS_GET_SV_SYNC                  0x0466
++#define LR11XX_GNSS_WRITE_SATELLITE_SEARCH_MASK  0x0472
++
++#define LR11XX_GNSS_SCALING_LATITUDE_DEG       90
++#define LR11XX_GNSS_SCALING_LONGITUDE_DEG      180
++#define LR11XX_GNSS_POSITION_SCALE             2048
++#define LR11XX_GNSS_DEG_1E7                    10000000LL
++#define LR11XX_GNSS_MAX_DETECTED_SATELLITES    32
++#define LR11XX_GNSS_DETECTED_SATELLITE_SIZE    4
++#define LR11XX_GNSS_VISIBLE_SATELLITE_SIZE     5
++#define LR11XX_GNSS_CONTEXT_STATUS_SIZE        9
++#define LR11XX_GNSS_READ_TIME_SIZE             12
++#define LR11XX_GNSS_READ_ASSISTANCE_POSITION_SIZE 4
++#define LR11XX_GNSS_READ_WEEK_NUMBER_ROLLOVER_SIZE 2
++#define LR11XX_GNSS_DELAY_RESET_AP_SIZE        3
++#define LR11XX_GNSS_KEEP_SYNC_STATUS_SIZE      5
++#define LR11XX_GNSS_READ_DEMOD_STATUS_SIZE     2
++#define LR11XX_GNSS_DOPPLER_SOLVER_RESULT_SIZE 18
++#define LR11XX_GNSS_READ_ALMANAC_STATUS_SIZE   53
++#define LR11XX_GNSS_SNR_TO_CNR_OFFSET          31
++#define LR11XX_GNSS_RSSI_TEST_PATH             0x09
++
++#define LR11XX_GNSS_DMC_STATUS                 0x18
++#define LR11XX_GNSS_DMC_ALMANAC_UPDATE_POS     1U
++#define LR11XX_GNSS_DMC_ALMANAC_UPDATE_GPS     (0x01U << LR11XX_GNSS_DMC_ALMANAC_UPDATE_POS)
++#define LR11XX_GNSS_DMC_ALMANAC_UPDATE_BEIDOU  (0x02U << LR11XX_GNSS_DMC_ALMANAC_UPDATE_POS)
++#define LR11XX_GNSS_DMC_FREQ_SEARCH_MSB_POS    0U
++#define LR11XX_GNSS_DMC_FREQ_SEARCH_MSB_MASK   (0x01U << LR11XX_GNSS_DMC_FREQ_SEARCH_MSB_POS)
++#define LR11XX_GNSS_DMC_FREQ_SEARCH_LSB_POS    7U
++#define LR11XX_GNSS_DMC_FREQ_SEARCH_LSB_MASK   (0x01U << LR11XX_GNSS_DMC_FREQ_SEARCH_LSB_POS)
++
++static int lr11xx_gnss_read_cmd_params(const struct device *dev, uint16_t opcode,
++					const uint8_t *params, size_t params_len,
++					uint8_t *data, size_t data_len)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	uint8_t hdr[6] = { LR11XX_OPCODE(opcode) };
++	uint8_t hdr_rx[6] = { 0 };
++	uint8_t dummy;
++	int ret;
++
++	if (params_len > sizeof(hdr) - 2U) {
++		return -EINVAL;
++	}
++
++	if (data == NULL && data_len != 0) {
++		return -EINVAL;
++	}
++
++	if (params != NULL && params_len != 0) {
++		memcpy(&hdr[2], params, params_len);
++	}
++
++	ret = mfd_lr11xx_wait_busy(dev, 1000);
++	if (ret < 0) {
++		return ret;
++	}
++
++	struct spi_buf tx_bufs[] = {
++		{ .buf = hdr, .len = 2U + params_len },
++	};
++	struct spi_buf rx_bufs[] = {
++		{ .buf = hdr_rx, .len = 2U + params_len },
++	};
++	struct spi_buf_set tx_set = { .buffers = tx_bufs, .count = 1 };
++	struct spi_buf_set rx_set = { .buffers = rx_bufs, .count = 1 };
++
++	ret = spi_transceive_dt(&config->spi, &tx_set, &rx_set);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_wait_busy(dev, 1000);
++	if (ret < 0) {
++		return ret;
++	}
++
++	if (data_len == 0) {
++		return 0;
++	}
++
++	struct spi_buf rx_data_bufs[] = {
++		{ .buf = &dummy, .len = 1 },
++		{ .buf = data, .len = data_len },
++	};
++
++	rx_set.buffers = rx_data_bufs;
++	rx_set.count = ARRAY_SIZE(rx_data_bufs);
++
++	return spi_read_dt(&config->spi, &rx_set);
++}
++
++const char *lr11xx_gnss_destination_name(enum lr11xx_gnss_destination destination)
++{
++	switch (destination) {
++	case LR11XX_GNSS_DESTINATION_HOST:
++		return "host";
++	case LR11XX_GNSS_DESTINATION_SOLVER:
++		return "solver";
++	case LR11XX_GNSS_DESTINATION_DMC:
++		return "dmc";
++	case LR11XX_GNSS_DESTINATION_UNKNOWN:
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_host_status_name(enum lr11xx_gnss_host_status status)
++{
++	switch (status) {
++	case LR11XX_GNSS_HOST_OK:
++		return "ok";
++	case LR11XX_GNSS_HOST_UNEXPECTED_CMD:
++		return "unexpected_command";
++	case LR11XX_GNSS_HOST_UNIMPLEMENTED_CMD:
++		return "unimplemented_command";
++	case LR11XX_GNSS_HOST_INVALID_PARAMETERS:
++		return "invalid_parameters";
++	case LR11XX_GNSS_HOST_MESSAGE_SANITY_CHECK_ERROR:
++		return "message_sanity_check_error";
++	case LR11XX_GNSS_HOST_IQ_CAPTURE_FAILED:
++		return "iq_capture_failed";
++	case LR11XX_GNSS_HOST_NO_TIME:
++		return "no_time";
++	case LR11XX_GNSS_HOST_NO_SATELLITE_DETECTED:
++		return "no_satellite_detected";
++	case LR11XX_GNSS_HOST_ALMANAC_IN_FLASH_TOO_OLD:
++		return "almanac_in_flash_too_old";
++	case LR11XX_GNSS_HOST_ALMANAC_UPDATE_CRC_ERROR:
++		return "almanac_update_crc_error";
++	case LR11XX_GNSS_HOST_ALMANAC_UPDATE_FLASH_INTEGRITY_ERROR:
++		return "almanac_update_flash_integrity_error";
++	case LR11XX_GNSS_HOST_ALMANAC_UPDATE_NOT_ALLOWED:
++		return "almanac_update_not_allowed";
++	case LR11XX_GNSS_HOST_ALMANAC_CRC_ERROR:
++		return "almanac_crc_error";
++	case LR11XX_GNSS_HOST_ALMANAC_VERSION_NOT_SUPPORTED:
++		return "almanac_version_not_supported";
++	case LR11XX_GNSS_HOST_NOT_ENOUGH_SV_FOR_NAV_MESSAGE:
++		return "not_enough_sv_for_nav_message";
++	case LR11XX_GNSS_HOST_TIME_DEMODULATION_FAILED:
++		return "time_demodulation_failed";
++	case LR11XX_GNSS_HOST_ALMANAC_DEMODULATION_FAILED:
++		return "almanac_demodulation_failed";
++	case LR11XX_GNSS_HOST_DETECTED_SV_DEACTIVATED:
++		return "detected_sv_deactivated";
++	case LR11XX_GNSS_HOST_ASSISTANCE_POSITION_POSSIBLY_WRONG:
++		return "assistance_position_possibly_wrong";
++	case LR11XX_GNSS_HOST_SCAN_ABORTED:
++		return "scan_aborted";
++	case LR11XX_GNSS_HOST_NAV_MESSAGE_INTERVAL_TOO_LARGE:
++		return "nav_message_interval_too_large";
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_time_status_name(enum lr11xx_gnss_read_time_status status)
++{
++	switch (status) {
++	case LR11XX_GNSS_READ_TIME_OK:
++		return "valid";
++	case LR11XX_GNSS_READ_TIME_32K_STOPPED:
++		return "32k_stopped";
++	case LR11XX_GNSS_READ_TIME_WN_TOW_NOT_SET:
++		return "wn_tow_not_set";
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_context_error_name(enum lr11xx_gnss_context_error error)
++{
++	switch (error) {
++	case LR11XX_GNSS_CONTEXT_NO_ERROR:
++		return "no_error";
++	case LR11XX_GNSS_CONTEXT_ALMANAC_TOO_OLD:
++		return "almanac_too_old";
++	case LR11XX_GNSS_CONTEXT_UPDATE_CRC_MISMATCH:
++		return "update_crc_mismatch";
++	case LR11XX_GNSS_CONTEXT_UPDATE_FLASH_MEMORY_INTEGRITY:
++		return "update_flash_memory_integrity";
++	case LR11XX_GNSS_CONTEXT_ALMANAC_UPDATE_NOT_ALLOWED:
++		return "almanac_update_not_allowed";
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_almanac_status_name(enum lr11xx_gnss_almanac_status_code status)
++{
++	switch (status) {
++	case LR11XX_GNSS_ALMANAC_INTERNAL_ACCURACY_TOO_LOW:
++		return "internal_accuracy_too_low";
++	case LR11XX_GNSS_ALMANAC_NO_TIME_SET:
++		return "no_time_set";
++	case LR11XX_GNSS_ALMANAC_IMPOSSIBLE_TO_FIND_NEXT_TIME:
++		return "impossible_to_find_next_time";
++	case LR11XX_GNSS_ALMANAC_NO_PAGE_ID_KNOWN:
++		return "no_page_id_known";
++	case LR11XX_GNSS_ALMANAC_NO_SAT_TO_UPDATE:
++		return "no_sat_to_update";
++	case LR11XX_GNSS_ALMANAC_AT_LEAST_ONE_SAT_MUST_BE_UPDATED:
++		return "at_least_one_sat_must_be_updated";
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_demod_status_name(enum lr11xx_gnss_demod_status_code status)
++{
++	switch (status) {
++	case LR11XX_GNSS_DEMOD_NO_BDS_ALMANAC_SV31_43:
++		return "no_bds_almanac_sv31_43";
++	case LR11XX_GNSS_DEMOD_SV_SELECTED_FOR_DEMOD_LOST:
++		return "sv_selected_for_demod_lost";
++	case LR11XX_GNSS_DEMOD_ALMANAC_DEMOD_ERROR:
++		return "almanac_demod_error";
++	case LR11XX_GNSS_DEMOD_WAKE_UP_AFTER_PREAMBLE:
++		return "wake_up_after_preamble";
++	case LR11XX_GNSS_DEMOD_20MS_REAL_TIME_FAILURE:
++		return "20ms_real_time_failure";
++	case LR11XX_GNSS_DEMOD_WAKE_UP_SYNC_FAILURE:
++		return "wake_up_sync_failure";
++	case LR11XX_GNSS_DEMOD_WEEK_NUMBER_NOT_VALIDATED:
++		return "week_number_not_validated";
++	case LR11XX_GNSS_DEMOD_NO_ACTIVATED_SAT_IN_SV_LIST:
++		return "no_activated_sat_in_sv_list";
++	case LR11XX_GNSS_DEMOD_SLEEP_TIME_TOO_LONG:
++		return "sleep_time_too_long";
++	case LR11XX_GNSS_DEMOD_WRONG_TIME_OF_WEEK_DEMOD:
++		return "wrong_time_of_week_demod";
++	case LR11XX_GNSS_DEMOD_PREAMBLE_NOT_VALIDATED:
++		return "preamble_not_validated";
++	case LR11XX_GNSS_DEMOD_DISABLE:
++		return "demod_disable";
++	case LR11XX_GNSS_DEMOD_EXTRACTION_FAILURE:
++		return "extraction_failure";
++	case LR11XX_GNSS_DEMOD_NO_BIT_CHANGE_FOUND_DURING_START_DEMOD:
++		return "no_bit_change_found_during_start_demod";
++	case LR11XX_GNSS_DEMOD_NO_BIT_CHANGE_FOUND_DURING_MULTISCAN:
++		return "no_bit_change_found_during_multiscan";
++	case LR11XX_GNSS_DEMOD_NO_SAT_FOUND:
++		return "no_sat_found";
++	case LR11XX_GNSS_DEMOD_WORD_SYNC_LOST:
++		return "word_sync_lost";
++	case LR11XX_GNSS_DEMOD_NOT_ENOUGH_PARITY_CHECK_FOUND:
++		return "not_enough_parity_check_found";
++	case LR11XX_GNSS_DEMOD_TOO_MANY_PARITY_CHECK_FOUND:
++		return "too_many_parity_check_found";
++	case LR11XX_GNSS_DEMOD_NO_PARITY_CHECK_FOUND:
++		return "no_parity_check_found";
++	case LR11XX_GNSS_DEMOD_WORD_SYNC_SEARCH_NOT_STARTED:
++		return "word_sync_search_not_started";
++	case LR11XX_GNSS_DEMOD_WORD_SYNC_POTENTIALLY_FOUND:
++		return "word_sync_potentially_found";
++	case LR11XX_GNSS_DEMOD_WORD_SYNC_FOUND:
++		return "word_sync_found";
++	case LR11XX_GNSS_DEMOD_TIME_OF_WEEK_FOUND:
++		return "time_of_week_found";
++	case LR11XX_GNSS_DEMOD_WEEK_NUMBER_FOUND:
++		return "week_number_found";
++	case LR11XX_GNSS_DEMOD_ALMANAC_FOUND_BUT_NOT_SAVED:
++		return "almanac_found_but_not_saved";
++	case LR11XX_GNSS_DEMOD_HALF_ALMANAC_FOUND_AND_SAVED:
++		return "half_almanac_found_and_saved";
++	case LR11XX_GNSS_DEMOD_ALMANAC_FOUND_AND_SAVED:
++		return "almanac_found_and_saved";
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_scan_mode_launched_name(enum lr11xx_gnss_scan_mode_launched mode)
++{
++	switch (mode) {
++	case LR11XX_GNSS_LAST_SCAN_MODE_ASSISTED:
++		return "assisted";
++	case LR11XX_GNSS_LAST_SCAN_MODE_AUTONOMOUS_NO_TIME_NO_AP:
++		return "autonomous_no_time_no_assistance_position";
++	case LR11XX_GNSS_LAST_SCAN_MODE_AUTONOMOUS_NO_AP:
++		return "autonomous_no_assistance_position";
++	case LR11XX_GNSS_LAST_SCAN_FETCH_TIME_OR_DOPPLER_SOLVER:
++		return "fetch_time_or_doppler_solver";
++	case LR11XX_GNSS_LAST_SCAN_ALMANAC_UPDATE:
++		return "almanac_update";
++	case LR11XX_GNSS_LAST_SCAN_KEEP_SYNC:
++		return "keep_sync";
++	case LR11XX_GNSS_LAST_SCAN_ALMANAC_UPDATE_1_CONSTELLATION:
++		return "almanac_update_1_constellation";
++	case LR11XX_GNSS_LAST_SCAN_ALMANAC_UPDATE_2_CONSTELLATIONS:
++		return "almanac_update_2_constellations";
++	default:
++		return "unknown";
++	}
++}
++
++const char *lr11xx_gnss_doppler_solver_error_name(
++	enum lr11xx_gnss_doppler_solver_error error)
++{
++	switch (error) {
++	case LR11XX_GNSS_DOPPLER_SOLVER_NO_ERROR:
++		return "no_error";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_RESIDUE_HIGH:
++		return "residue_high";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_NOT_CONVERGED:
++		return "not_converged";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_NOT_ENOUGH_SV:
++		return "not_enough_sv";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_ILL_MATRIX:
++		return "ill_matrix";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_TIME_ERROR:
++		return "time_error";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_PARTIAL_ALMANAC_TOO_OLD:
++		return "partial_almanac_too_old";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_NOT_CONSISTENT_WITH_HISTORY:
++		return "not_consistent_with_history";
++	case LR11XX_GNSS_DOPPLER_SOLVER_ERROR_ALL_ALMANAC_TOO_OLD:
++		return "all_almanac_too_old";
++	default:
++		return "unknown";
++	}
++}
++
++static int lr11xx_gnss_check_device(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++
++	if (config->variant != LR11XX_LR1120 && config->variant != LR11XX_LR1110) {
++		return -ENOTSUP;
++	}
++
++	return 0;
++}
++
++static const struct device *lr11xx_gnss_resolve_dev(const struct device *dev)
++{
++	return mfd_lr11xx_resolve_parent(dev);
++}
++
++#define LR11XX_GNSS_RESOLVE_DEV(_dev)		\
++	do {					\
++		(_dev) = lr11xx_gnss_resolve_dev(_dev);	\
++		if ((_dev) == NULL) {		\
++			return -ENODEV;		\
++		}				\
++	} while (false)
++
++static int lr11xx_gnss_begin_locked(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	ret = lr11xx_gnss_check_device(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE, LR11XX_STATE_GNSS)) {
++		return -EBUSY;
++	}
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		k_mutex_unlock(&data->lock);
++		atomic_set(&data->state, LR11XX_REST_STATE);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int lr11xx_gnss_end_locked(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	ret = lr11xx_configure_lora_irqs(dev);
++	/*
++	 * Do not use lr11xx_set_sleep() or force standby here. GNSS timekeeping
++	 * depends on the LR11xx 32 kHz clock and some GNSS commands update the
++	 * internal time context for the next command. Leave the radio mode as the
++	 * GNSS firmware left it so callers can chain SetTime -> Scan.
++	 */
++	atomic_set(&data->state, LR11XX_REST_STATE);
++	k_mutex_unlock(&data->lock);
++
++	return ret;
++}
++
++static enum lr11xx_gnss_destination lr11xx_gnss_destination_from_raw(const uint8_t *raw,
++								    uint16_t raw_len)
++{
++	if (raw_len == 0 || raw == NULL) {
++		return LR11XX_GNSS_DESTINATION_UNKNOWN;
++	}
++
++	switch (raw[0]) {
++	case LR11XX_GNSS_DESTINATION_HOST:
++	case LR11XX_GNSS_DESTINATION_SOLVER:
++	case LR11XX_GNSS_DESTINATION_DMC:
++		return raw[0];
++	default:
++		return LR11XX_GNSS_DESTINATION_UNKNOWN;
++	}
++}
++
++static int lr11xx_gnss_read_result_size_locked(const struct device *dev, uint16_t *result_size)
++{
++	uint8_t buf[2];
++	int ret;
++
++	if (result_size == NULL) {
++		return -EINVAL;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_SCAN_GET_RES_SIZE, buf, sizeof(buf));
++	if (ret < 0) {
++		return ret;
++	}
++
++	*result_size = sys_get_be16(buf);
++	return 0;
++}
++
++static int lr11xx_gnss_read_results_locked(const struct device *dev, uint8_t *result_buffer,
++					   uint16_t result_buffer_size)
++{
++	if (result_buffer == NULL && result_buffer_size != 0) {
++		return -EINVAL;
++	}
++
++	return mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_SCAN_READ_RES, result_buffer, result_buffer_size);
++}
++
++static int lr11xx_gnss_read_nb_detected_satellites_locked(const struct device *dev,
++							  uint8_t *count)
++{
++	if (count == NULL) {
++		return -EINVAL;
++	}
++
++	return mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_GET_NB_SATELLITES, count, 1);
++}
++
++static int lr11xx_gnss_set_assistance_position_locked(
++	const struct device *dev, const struct lr11xx_gnss_assistance_position *position)
++{
++	int16_t lat;
++	int16_t lon;
++	uint8_t buf[4];
++
++	if (position == NULL) {
++		return -EINVAL;
++	}
++
++	lat = (int16_t)((int64_t)position->latitude_deg_1e7 * LR11XX_GNSS_POSITION_SCALE /
++			(LR11XX_GNSS_SCALING_LATITUDE_DEG * LR11XX_GNSS_DEG_1E7));
++	lon = (int16_t)((int64_t)position->longitude_deg_1e7 * LR11XX_GNSS_POSITION_SCALE /
++			(LR11XX_GNSS_SCALING_LONGITUDE_DEG * LR11XX_GNSS_DEG_1E7));
++	sys_put_be16((uint16_t)lat, &buf[0]);
++	sys_put_be16((uint16_t)lon, &buf[2]);
++
++	return mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_ASSISTANCE_POSITION, buf, sizeof(buf));
++}
++
++static int lr11xx_gnss_read_detected_satellites_locked(
++	const struct device *dev, struct lr11xx_gnss_detected_satellite *satellites,
++	uint8_t satellites_size, uint8_t *satellites_count)
++{
++	uint8_t raw[LR11XX_GNSS_MAX_DETECTED_SATELLITES * LR11XX_GNSS_DETECTED_SATELLITE_SIZE];
++	uint8_t count;
++	uint8_t fetch_count;
++	int ret;
++
++	if (satellites_count == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_read_nb_detected_satellites_locked(dev, &count);
++	if (ret < 0) {
++		return ret;
++	}
++
++	*satellites_count = count;
++	if (satellites == NULL || satellites_size == 0 || count == 0) {
++		return 0;
++	}
++
++	fetch_count = MIN(count, MIN(satellites_size, LR11XX_GNSS_MAX_DETECTED_SATELLITES));
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_GET_SATELLITES, raw,
++				  fetch_count * LR11XX_GNSS_DETECTED_SATELLITE_SIZE);
++	if (ret < 0) {
++		return ret;
++	}
++
++	for (uint8_t i = 0; i < fetch_count; i++) {
++		size_t off = i * LR11XX_GNSS_DETECTED_SATELLITE_SIZE;
++
++		satellites[i].satellite_id = raw[off];
++		satellites[i].cnr = raw[off + 1] + LR11XX_GNSS_SNR_TO_CNR_OFFSET;
++		satellites[i].doppler_hz = (int16_t)sys_get_be16(&raw[off + 2]);
++	}
++
++	return count > satellites_size ? -ENOBUFS : 0;
++}
++
++int lr11xx_gnss_read_firmware_version(const struct device *dev,
++				       struct lr11xx_gnss_version *version)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[2];
++	int ret;
++
++	if (version == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_FW_VERSION, buf, sizeof(buf));
++	if (ret == 0) {
++		version->firmware = buf[0];
++		version->almanac = buf[1];
++	}
++
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_supported_constellations(const struct device *dev,
++					      uint8_t *constellations)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++
++	if (constellations == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_SUPPORTED_CONST, constellations, 1);
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_constellations(const struct device *dev,
++				    uint8_t *constellations)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	if (constellations == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_CONSTELLATION, constellations, 1);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_constellations(const struct device *dev, uint8_t constellations)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_CONSTELLATION, &constellations, 1);
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_frequency_search_space(
++	const struct device *dev,
++	enum lr11xx_gnss_frequency_search_space frequency_search_space)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t raw = frequency_search_space;
++	int ret;
++	int end_ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_FREQ_SEARCH_SPACE, &raw, sizeof(raw));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_frequency_search_space(
++	const struct device *dev,
++	enum lr11xx_gnss_frequency_search_space *frequency_search_space)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t raw;
++	int ret;
++	int end_ret;
++
++	if (frequency_search_space == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_FREQ_SEARCH_SPACE, &raw, sizeof(raw));
++	if (ret == 0) {
++		*frequency_search_space = (enum lr11xx_gnss_frequency_search_space)raw;
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_rssi_test(const struct device *dev, int8_t *rssi_dbm)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t params[2] = { LR11XX_GNSS_RSSI_TEST_PATH, 0x00 };
++	uint8_t buf[2];
++	int ret;
++	int end_ret;
++
++	if (rssi_dbm == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_cmd_params(dev, LR11XX_GNSS_READ_RSSI_TEST,
++					  params, sizeof(params), buf, sizeof(buf));
++	if (ret == 0) {
++		*rssi_dbm = (int8_t)buf[1];
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_get_nb_visible_satellites(
++	const struct device *dev,
++	uint32_t gps_time_s,
++	const struct lr11xx_gnss_assistance_position *position,
++	uint8_t constellation,
++	uint8_t *visible_satellites)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int16_t lat;
++	int16_t lon;
++	uint8_t params[9];
++	int ret;
++	int end_ret;
++
++	if (position == NULL || visible_satellites == NULL) {
++		return -EINVAL;
++	}
++
++	if (constellation != LR11XX_GNSS_CONSTELLATION_GPS &&
++	    constellation != LR11XX_GNSS_CONSTELLATION_BEIDOU) {
++		return -EINVAL;
++	}
++
++	lat = (int16_t)((int64_t)position->latitude_deg_1e7 * LR11XX_GNSS_POSITION_SCALE /
++			(LR11XX_GNSS_SCALING_LATITUDE_DEG * LR11XX_GNSS_DEG_1E7));
++	lon = (int16_t)((int64_t)position->longitude_deg_1e7 * LR11XX_GNSS_POSITION_SCALE /
++			(LR11XX_GNSS_SCALING_LONGITUDE_DEG * LR11XX_GNSS_DEG_1E7));
++
++	sys_put_be32(gps_time_s, &params[0]);
++	sys_put_be16((uint16_t)lat, &params[4]);
++	sys_put_be16((uint16_t)lon, &params[6]);
++	params[8] = constellation - 1U;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_cmd_params(dev, LR11XX_GNSS_GET_SV_VISIBLE,
++					  params, sizeof(params), visible_satellites, 1);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_visible_satellites(
++	const struct device *dev,
++	struct lr11xx_gnss_visible_satellite *satellites,
++	uint8_t satellites_count)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t raw[LR11XX_GNSS_MAX_VISIBLE_SATELLITES * LR11XX_GNSS_VISIBLE_SATELLITE_SIZE];
++	uint16_t read_size;
++	int ret;
++	int end_ret;
++
++	if (satellites == NULL || satellites_count == 0 ||
++	    satellites_count > LR11XX_GNSS_MAX_VISIBLE_SATELLITES) {
++		return -EINVAL;
++	}
++
++	read_size = satellites_count * LR11XX_GNSS_VISIBLE_SATELLITE_SIZE;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_GET_SV_VISIBLE_DOPPLER, raw, read_size);
++	if (ret == 0) {
++		for (uint8_t i = 0; i < satellites_count; i++) {
++			size_t off = i * LR11XX_GNSS_VISIBLE_SATELLITE_SIZE;
++
++			satellites[i].satellite_id = raw[off];
++			satellites[i].doppler_hz = (int16_t)sys_get_be16(&raw[off + 1]);
++			satellites[i].doppler_error_hz = (int16_t)sys_get_be16(&raw[off + 3]);
++		}
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_assistance_position(const struct device *dev,
++					const struct lr11xx_gnss_assistance_position *position)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++
++	if (position == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_set_assistance_position_locked(dev, position);
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_assistance_position(
++	const struct device *dev,
++	struct lr11xx_gnss_assistance_position *position)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_READ_ASSISTANCE_POSITION_SIZE];
++	int16_t raw_lat;
++	int16_t raw_lon;
++	int ret;
++	int end_ret;
++
++	if (position == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_ASSISTANCE_POSITION, buf, sizeof(buf));
++	if (ret == 0) {
++		raw_lat = (int16_t)sys_get_be16(&buf[0]);
++		raw_lon = (int16_t)sys_get_be16(&buf[2]);
++		position->latitude_deg_1e7 =
++			(int32_t)((int64_t)raw_lat *
++				  LR11XX_GNSS_SCALING_LATITUDE_DEG *
++				  LR11XX_GNSS_DEG_1E7 / LR11XX_GNSS_POSITION_SCALE);
++		position->longitude_deg_1e7 =
++			(int32_t)((int64_t)raw_lon *
++				  LR11XX_GNSS_SCALING_LONGITUDE_DEG *
++				  LR11XX_GNSS_DEG_1E7 / LR11XX_GNSS_POSITION_SCALE);
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_time(const struct device *dev, uint32_t gps_time_s,
++			 uint16_t time_accuracy_ms)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[6];
++	int ret;
++	int end_ret;
++
++	sys_put_be32(gps_time_s, &buf[0]);
++	sys_put_be16(time_accuracy_ms, &buf[4]);
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_TIME, buf, sizeof(buf));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_reset_time(const struct device *dev)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_RESET_TIME, NULL, 0);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_reset_position(const struct device *dev)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_RESET_POSITION, NULL, 0);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_week_number_rollover(
++	const struct device *dev,
++	struct lr11xx_gnss_week_number_rollover *week_number_rollover)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_READ_WEEK_NUMBER_ROLLOVER_SIZE];
++	int ret;
++	int end_ret;
++
++	if (week_number_rollover == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_WEEK_NUMBER_ROLLOVER,
++				  buf, sizeof(buf));
++	if (ret == 0) {
++		week_number_rollover->status =
++			(enum lr11xx_gnss_week_number_rollover_status)buf[0];
++		week_number_rollover->rollover = buf[1];
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_config_delay_reset_assistance_position(const struct device *dev,
++						       uint32_t delay_s)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_DELAY_RESET_AP_SIZE];
++	int ret;
++	int end_ret;
++
++	if (delay_s > 0xffffff) {
++		return -EINVAL;
++	}
++
++	buf[0] = (delay_s >> 16) & 0xff;
++	buf[1] = (delay_s >> 8) & 0xff;
++	buf[2] = delay_s & 0xff;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_CONFIG_DELAY_RESET_AP,
++				   buf, sizeof(buf));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_delay_reset_assistance_position(const struct device *dev,
++						     uint32_t *delay_s)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_DELAY_RESET_AP_SIZE];
++	int ret;
++	int end_ret;
++
++	if (delay_s == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_DELAY_RESET_AP,
++				  buf, sizeof(buf));
++	if (ret == 0) {
++		*delay_s = ((uint32_t)buf[0] << 16) | ((uint32_t)buf[1] << 8) | buf[2];
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_fetch_time(const struct device *dev,
++			   enum lr11xx_gnss_search_mode search_mode,
++			   enum lr11xx_gnss_fetch_time_option option,
++			   k_timeout_t timeout)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	struct lr11xx_data *data = dev->data;
++	uint8_t buf[2];
++	int ret;
++	int end_ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_set_dio_irq_params(dev,
++					LR11XX_IRQ_GNSS_SCAN_DONE |
++					LR11XX_IRQ_CMD_ERR |
++					LR11XX_IRQ_ERR, 0);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	ret = lr11xx_clear_irq_status(dev, LR11XX_IRQ_ALL);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	k_sem_reset(&data->gnss_done_sem);
++	data->gnss_status = -EAGAIN;
++
++	buf[0] = search_mode;
++	buf[1] = option;
++	ret = mfd_lr11xx_write_cmd_no_wait(dev, LR11XX_GNSS_FETCH_TIME, buf, sizeof(buf));
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	k_mutex_unlock(&data->lock);
++	ret = k_sem_take(&data->gnss_done_sem, timeout);
++	k_mutex_lock(&data->lock, K_FOREVER);
++	if (ret < 0) {
++		(void)lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++		goto out_end;
++	}
++
++	ret = data->gnss_status;
++
++out_end:
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_time(const struct device *dev, struct lr11xx_gnss_time *time)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_READ_TIME_SIZE];
++	int ret;
++	int end_ret;
++
++	if (time == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_TIME, buf, sizeof(buf));
++	if (ret == 0) {
++		time->error_code = (enum lr11xx_gnss_read_time_status)buf[0];
++		time->gps_time_s = sys_get_be32(&buf[1]);
++		time->us_in_s = (((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) |
++				 buf[7]) / 16U;
++		time->time_accuracy_us = sys_get_be32(&buf[8]) / 16U;
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_get_context_status(const struct device *dev,
++				   struct lr11xx_gnss_context_status *status)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_CONTEXT_STATUS_SIZE];
++	int ret;
++	int end_ret;
++
++	if (status == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_GET_CONTEXT_STATUS, buf, sizeof(buf));
++	if (ret == 0) {
++		if (buf[0] != LR11XX_GNSS_DESTINATION_DMC || buf[1] != LR11XX_GNSS_DMC_STATUS) {
++			ret = -EIO;
++		} else {
++			status->firmware_version = buf[2];
++			status->global_almanac_crc = sys_get_le32(&buf[3]);
++			status->error_code = (enum lr11xx_gnss_context_error)(buf[7] >> 4);
++			status->almanac_update_gps =
++				(buf[7] & LR11XX_GNSS_DMC_ALMANAC_UPDATE_GPS) != 0;
++			status->almanac_update_beidou =
++				(buf[7] & LR11XX_GNSS_DMC_ALMANAC_UPDATE_BEIDOU) != 0;
++			status->frequency_search_space =
++				(enum lr11xx_gnss_frequency_search_space)
++				(((((buf[7] & LR11XX_GNSS_DMC_FREQ_SEARCH_MSB_MASK) >>
++				    LR11XX_GNSS_DMC_FREQ_SEARCH_MSB_POS) << 1) |
++				  ((buf[8] & LR11XX_GNSS_DMC_FREQ_SEARCH_LSB_MASK) >>
++				   LR11XX_GNSS_DMC_FREQ_SEARCH_LSB_POS)));
++		}
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_almanac_status(const struct device *dev,
++				    struct lr11xx_gnss_almanac_status *status)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_READ_ALMANAC_STATUS_SIZE];
++	int ret;
++	int end_ret;
++
++	if (status == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_ALMANAC_STATUS, buf, sizeof(buf));
++	if (ret == 0) {
++		status->gps_status = (enum lr11xx_gnss_almanac_status_code)(int8_t)buf[0];
++		status->next_gps_time_sat_to_update_ms = sys_get_be32(&buf[1]);
++		status->next_gps_nb_subframe_to_demodulate = buf[5];
++		status->next_gps_sat_id_to_update_in_sub_4 = buf[6];
++		status->next_gps_sat_id_to_update_in_sub_5 = buf[7];
++		status->next_gps_subframe_id_start = buf[8];
++		status->nb_sat_gps_to_update = buf[9];
++		status->sat_id_gps_to_update = sys_get_be32(&buf[10]);
++		status->sat_id_gps_activated = sys_get_be32(&buf[14]);
++		status->beidou_status = (enum lr11xx_gnss_almanac_status_code)(int8_t)buf[18];
++		status->next_beidou_time_sat_to_update_ms = sys_get_be32(&buf[19]);
++		status->next_beidou_nb_subframe_to_demodulate = buf[23];
++		status->next_beidou_sat_id_to_update_in_sub_4 = buf[24];
++		status->next_beidou_sat_id_to_update_in_sub_5 = buf[25];
++		status->next_beidou_subframe_id_start = buf[26];
++		status->nb_sat_beidou_to_update = buf[27];
++		status->sat_id_beidou_to_update[0] = sys_get_be32(&buf[28]);
++		status->sat_id_beidou_to_update[1] = sys_get_be32(&buf[32]);
++		status->sat_id_beidou_activated[0] = sys_get_be32(&buf[36]);
++		status->sat_id_beidou_activated[1] = sys_get_be32(&buf[40]);
++		status->sat_id_beidou_black_list[0] = sys_get_be32(&buf[44]);
++		status->sat_id_beidou_black_list[1] = sys_get_be32(&buf[48]);
++		status->next_am_id = buf[52];
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_almanac_update(const struct device *dev, uint8_t constellations)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_ALMANAC_UPDATE,
++				   &constellations, sizeof(constellations));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_almanac_update(const struct device *dev, uint8_t *constellations)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	if (constellations == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_ALMANAC_UPDATE,
++				  constellations, sizeof(*constellations));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_almanac_per_satellites(const struct device *dev,
++					    uint8_t sv_id_start,
++					    uint8_t satellites_count,
++					    uint8_t *almanacs,
++					    uint16_t almanacs_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t params[2];
++	uint16_t read_size;
++	int ret;
++	int end_ret;
++
++	if (satellites_count == 0) {
++		return -EINVAL;
++	}
++
++	read_size = satellites_count * LR11XX_GNSS_SINGLE_ALMANAC_READ_SIZE;
++	if (almanacs == NULL || almanacs_size < read_size) {
++		return -EINVAL;
++	}
++
++	params[0] = sv_id_start;
++	params[1] = satellites_count;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_cmd_params(dev, LR11XX_GNSS_READ_ALMANAC_PER_SATELLITE,
++					  params, sizeof(params), almanacs, read_size);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_almanac_date_for_satellite(const struct device *dev,
++						uint8_t sv_id,
++						uint16_t *almanac_date)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t record[LR11XX_GNSS_SINGLE_ALMANAC_READ_SIZE];
++	int ret;
++
++	if (almanac_date == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_read_almanac_per_satellites(dev, sv_id, 1, record, sizeof(record));
++	if (ret < 0) {
++		return ret;
++	}
++
++	/*
++	 * Semtech's legacy driver reads this field from LR11xx memory as
++	 * little-endian bytes at offset 1 of each 22-byte almanac record.
++	 */
++	*almanac_date = sys_get_le16(&record[1]);
++
++	return 0;
++}
++
++uint16_t lr11xx_gnss_compute_almanac_age(uint16_t almanac_date,
++					 uint16_t days_between_epoch_and_last_gps_rollover,
++					 uint16_t days_since_epoch)
++{
++	return days_since_epoch - (almanac_date + days_between_epoch_and_last_gps_rollover);
++}
++
++int lr11xx_gnss_config_almanac_update_period(const struct device *dev,
++					     uint8_t constellation,
++					     enum lr11xx_gnss_sv_type sv_type,
++					     uint16_t period_days)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[4];
++	int ret;
++	int end_ret;
++
++	buf[0] = constellation;
++	buf[1] = sv_type;
++	sys_put_be16(period_days, &buf[2]);
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_CONFIG_ALMANAC_UPDATE_PERIOD,
++				   buf, sizeof(buf));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_almanac_update_period(const struct device *dev,
++					   uint8_t constellation,
++					   enum lr11xx_gnss_sv_type sv_type,
++					   uint16_t *period_days)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t params[2];
++	uint8_t buf[2];
++	int ret;
++	int end_ret;
++
++	if (period_days == NULL) {
++		return -EINVAL;
++	}
++
++	params[0] = constellation;
++	params[1] = sv_type;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_cmd_params(dev, LR11XX_GNSS_READ_ALMANAC_UPDATE_PERIOD,
++					  params, sizeof(params), buf, sizeof(buf));
++	if (ret == 0) {
++		*period_days = sys_get_be16(buf);
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_gps_satellite_search_mask(const struct device *dev,
++					      uint32_t gps_satellites_1_32)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[5];
++	int ret;
++	int end_ret;
++
++	buf[0] = LR11XX_GNSS_CONSTELLATION_GPS;
++	sys_put_be32(gps_satellites_1_32, &buf[1]);
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_WRITE_SATELLITE_SEARCH_MASK,
++				   buf, sizeof(buf));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_set_beidou_satellite_search_mask(const struct device *dev,
++						 uint32_t beidou_satellites_1_32,
++						 uint32_t beidou_satellites_33_63)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[9];
++	int ret;
++	int end_ret;
++
++	buf[0] = LR11XX_GNSS_CONSTELLATION_BEIDOU;
++	sys_put_be32(beidou_satellites_1_32, &buf[1]);
++	sys_put_be32(beidou_satellites_33_63, &buf[5]);
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_WRITE_SATELLITE_SEARCH_MASK,
++				   buf, sizeof(buf));
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_get_sv_sync(const struct device *dev, uint8_t constellation,
++			    uint8_t *sv_sync_list, uint8_t sv_sync_list_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	if (sv_sync_list == NULL && sv_sync_list_size != 0) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_cmd_params(dev, LR11XX_GNSS_GET_SV_SYNC,
++					  &constellation, sizeof(constellation),
++					  sv_sync_list, sv_sync_list_size);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_almanac_update(const struct device *dev, const uint8_t *blocks,
++			       uint16_t blocks_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret = 0;
++	int end_ret;
++
++	if (blocks == NULL) {
++		return -EINVAL;
++	}
++
++	if (blocks_size == 0 ||
++	    (blocks_size % LR11XX_GNSS_SINGLE_ALMANAC_WRITE_SIZE) != 0) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	for (uint16_t off = 0; off < blocks_size;
++	     off += LR11XX_GNSS_SINGLE_ALMANAC_WRITE_SIZE) {
++		ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_ALMANAC_UPDATE,
++					   &blocks[off],
++					   LR11XX_GNSS_SINGLE_ALMANAC_WRITE_SIZE);
++		if (ret < 0) {
++			break;
++		}
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_almanac_update_from_sat(const struct device *dev,
++					uint8_t constellations,
++					enum lr11xx_gnss_search_mode search_mode,
++					k_timeout_t timeout)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	struct lr11xx_data *data = dev->data;
++	uint8_t buf[2];
++	int ret;
++	int end_ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_set_dio_irq_params(dev,
++					LR11XX_IRQ_GNSS_SCAN_DONE |
++					LR11XX_IRQ_CMD_ERR |
++					LR11XX_IRQ_ERR, 0);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	ret = lr11xx_clear_irq_status(dev, LR11XX_IRQ_ALL);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	k_sem_reset(&data->gnss_done_sem);
++	data->gnss_status = -EAGAIN;
++
++	buf[0] = search_mode;
++	buf[1] = constellations;
++	ret = mfd_lr11xx_write_cmd_no_wait(dev, LR11XX_GNSS_ALMANAC_UPDATE_FROM_SAT,
++					   buf, sizeof(buf));
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	k_mutex_unlock(&data->lock);
++	ret = k_sem_take(&data->gnss_done_sem, timeout);
++	k_mutex_lock(&data->lock, K_FOREVER);
++	if (ret < 0) {
++		(void)lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++		goto out_end;
++	}
++
++	ret = data->gnss_status;
++
++out_end:
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_keep_sync_status(const struct device *dev,
++				      uint8_t constellation,
++				      struct lr11xx_gnss_keep_sync_status *status)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t params[1];
++	uint8_t buf[LR11XX_GNSS_KEEP_SYNC_STATUS_SIZE];
++	int ret;
++	int end_ret;
++
++	if (status == NULL) {
++		return -EINVAL;
++	}
++
++	if (constellation != LR11XX_GNSS_CONSTELLATION_GPS &&
++	    constellation != LR11XX_GNSS_CONSTELLATION_BEIDOU) {
++		return -EINVAL;
++	}
++
++	params[0] = constellation;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_cmd_params(dev, LR11XX_GNSS_READ_KEEP_SYNC_STATUS,
++					  params, sizeof(params), buf, sizeof(buf));
++	if (ret == 0) {
++		status->visible_satellites = buf[0];
++		status->time_elapsed_ms = sys_get_be32(&buf[1]);
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_push_solver_msg(const struct device *dev, const uint8_t *payload,
++				uint16_t payload_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	if (payload == NULL && payload_size != 0) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_PUSH_SOLVER_MSG, payload, payload_size);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_push_dmc_msg(const struct device *dev, const uint8_t *payload,
++			     uint16_t payload_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	if (payload == NULL && payload_size != 0) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_PUSH_DMC_MSG, payload, payload_size);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_demod_status(const struct device *dev,
++				  struct lr11xx_gnss_demod_status *status)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_READ_DEMOD_STATUS_SIZE];
++	int ret;
++	int end_ret;
++
++	if (status == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_DEMOD_STATUS, buf, sizeof(buf));
++	if (ret == 0) {
++		status->status = (enum lr11xx_gnss_demod_status_code)(int8_t)buf[0];
++		status->info = buf[1];
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_cumulative_timing(const struct device *dev,
++				       uint8_t *buffer,
++				       uint16_t buffer_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++	int end_ret;
++
++	if (buffer == NULL || buffer_size < LR11XX_GNSS_CUMULATIVE_TIMING_SIZE) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_CUMULATIVE_TIMING, buffer,
++				  LR11XX_GNSS_CUMULATIVE_TIMING_SIZE);
++	end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_result_size(const struct device *dev, uint16_t *result_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_result_size_locked(dev, result_size);
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_results(const struct device *dev, uint8_t *result_buffer,
++			     uint16_t result_buffer_size)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_results_locked(dev, result_buffer, result_buffer_size);
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_detected_satellites(const struct device *dev,
++					 struct lr11xx_gnss_detected_satellite *satellites,
++					 uint8_t satellites_size,
++					 uint8_t *satellites_count)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	int ret;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_gnss_read_detected_satellites_locked(dev, satellites, satellites_size,
++							  satellites_count);
++	int end_ret = lr11xx_gnss_end_locked(dev);
++
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_last_scan_mode_launched(
++	const struct device *dev,
++	enum lr11xx_gnss_scan_mode_launched *last_scan_mode)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t mode;
++	int ret;
++	int end_ret;
++
++	if (last_scan_mode == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_LAST_SCAN_MODE, &mode, sizeof(mode));
++	if (ret == 0) {
++		*last_scan_mode = (enum lr11xx_gnss_scan_mode_launched)mode;
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_read_doppler_solver_result(
++	const struct device *dev,
++	struct lr11xx_gnss_doppler_solver_result *solver_result)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	uint8_t buf[LR11XX_GNSS_DOPPLER_SOLVER_RESULT_SIZE];
++	int ret;
++	int end_ret;
++
++	if (solver_result == NULL) {
++		return -EINVAL;
++	}
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = mfd_lr11xx_read_cmd(dev, LR11XX_GNSS_READ_DOPPLER_SOLVER_RESULT, buf, sizeof(buf));
++	if (ret == 0) {
++		solver_result->error_code = (enum lr11xx_gnss_doppler_solver_error)buf[0];
++		solver_result->satellites_used = buf[1];
++		solver_result->one_shot_latitude_raw = sys_get_be16(&buf[2]);
++		solver_result->one_shot_longitude_raw = sys_get_be16(&buf[4]);
++		solver_result->one_shot_accuracy_raw = sys_get_be16(&buf[6]);
++		solver_result->one_shot_xtal_ppb = sys_get_be16(&buf[8]);
++		solver_result->filtered_latitude_raw = sys_get_be16(&buf[10]);
++		solver_result->filtered_longitude_raw = sys_get_be16(&buf[12]);
++		solver_result->filtered_accuracy_raw = sys_get_be16(&buf[14]);
++		solver_result->filtered_xtal_ppb = sys_get_be16(&buf[16]);
++	}
++
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
++
++int lr11xx_gnss_scan(const struct device *dev,
++		     const struct lr11xx_gnss_scan_config *config,
++		     struct lr11xx_gnss_scan_result *result,
++		     k_timeout_t timeout)
++{
++	LR11XX_GNSS_RESOLVE_DEV(dev);
++	struct lr11xx_data *data = dev->data;
++	uint8_t scan_buf[3];
++	uint16_t result_size;
++	int ret;
++	int end_ret;
++
++	if (config == NULL || result == NULL) {
++		return -EINVAL;
++	}
++
++	result->raw_len = 0;
++	result->destination = LR11XX_GNSS_DESTINATION_UNKNOWN;
++	result->detected_satellites = 0;
++
++	ret = lr11xx_gnss_begin_locked(dev);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = lr11xx_set_dio_irq_params(dev,
++					LR11XX_IRQ_GNSS_SCAN_DONE |
++					LR11XX_IRQ_CMD_ERR |
++					LR11XX_IRQ_ERR, 0);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	ret = lr11xx_clear_irq_status(dev, LR11XX_IRQ_ALL);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	if (config->constellations != 0) {
++		ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_CONSTELLATION,
++					   &config->constellations, 1);
++		if (ret < 0) {
++			goto out_end;
++		}
++	}
++
++	if (config->use_assistance_position) {
++		ret = lr11xx_gnss_set_assistance_position_locked(dev, &config->assistance_position);
++		if (ret < 0) {
++			goto out_end;
++		}
++	}
++
++	scan_buf[0] = config->scan_mode;
++	ret = mfd_lr11xx_write_cmd(dev, LR11XX_GNSS_SET_SCAN_MODE, scan_buf, 1);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	k_sem_reset(&data->gnss_done_sem);
++	data->gnss_status = -EAGAIN;
++
++	scan_buf[0] = config->search_mode;
++	scan_buf[1] = config->result_fields;
++	scan_buf[2] = config->max_satellites;
++	ret = mfd_lr11xx_write_cmd_no_wait(dev, LR11XX_GNSS_SCAN, scan_buf, sizeof(scan_buf));
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	k_mutex_unlock(&data->lock);
++	ret = k_sem_take(&data->gnss_done_sem, timeout);
++	k_mutex_lock(&data->lock, K_FOREVER);
++	if (ret < 0) {
++		(void)lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++		goto out_end;
++	}
++
++	ret = data->gnss_status;
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	ret = lr11xx_gnss_read_result_size_locked(dev, &result_size);
++	if (ret < 0) {
++		goto out_end;
++	}
++
++	result->raw_len = result_size;
++	result->destination = LR11XX_GNSS_DESTINATION_UNKNOWN;
++	if (result_size > result->raw_size) {
++		ret = -ENOBUFS;
++		goto out_end;
++	}
++
++	ret = lr11xx_gnss_read_results_locked(dev, result->raw, result_size);
++	if (ret < 0) {
++		goto out_end;
++	}
++	result->destination = lr11xx_gnss_destination_from_raw(result->raw, result_size);
++
++	ret = lr11xx_gnss_read_nb_detected_satellites_locked(dev, &result->detected_satellites);
++	if (ret < 0) {
++		result->detected_satellites = 0;
++		ret = 0;
++	}
++
++out_end:
++	end_ret = lr11xx_gnss_end_locked(dev);
++	return ret < 0 ? ret : end_ret;
++}
+diff --git a/drivers/lora/native/lr11xx/lr11xx_gnss_dev.c b/drivers/lora/native/lr11xx/lr11xx_gnss_dev.c
+new file mode 100644
+index 00000000000..54d7b0a5feb
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx_gnss_dev.c
+@@ -0,0 +1,69 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++
++#include <zephyr/device.h>
++#include <zephyr/drivers/lora/lr11xx_gnss.h>
++#include <zephyr/drivers/mfd/lr11xx.h>
++
++#define DT_DRV_COMPAT semtech_lr11xx_gnss
++
++const struct lr11xx_gnss_device_config *lr11xx_gnss_get_device_config(
++	const struct device *gnss_dev)
++{
++	const struct lr11xx_gnss_device_config *config;
++
++	if (gnss_dev == NULL) {
++		return NULL;
++	}
++
++	config = gnss_dev->config;
++	if (config == NULL || config->mfd.magic != MFD_LR11XX_CHILD_CONFIG_MAGIC) {
++		return NULL;
++	}
++
++	return config;
++}
++
++const struct device *lr11xx_gnss_get_parent(const struct device *gnss_dev)
++{
++	const struct lr11xx_gnss_device_config *config =
++		lr11xx_gnss_get_device_config(gnss_dev);
++
++	if (config == NULL) {
++		return NULL;
++	}
++
++	return mfd_lr11xx_get_parent(gnss_dev);
++}
++
++static int lr11xx_gnss_dev_init(const struct device *dev)
++{
++	(void)dev;
++
++	return 0;
++}
++
++#define LR11XX_GNSS_DEV_DEFINE(inst)						\
++	static const struct lr11xx_gnss_device_config				\
++		lr11xx_gnss_config_##inst = {					\
++			.mfd = {						\
++				.magic = MFD_LR11XX_CHILD_CONFIG_MAGIC,		\
++				.parent = DEVICE_DT_GET(DT_INST_PARENT(inst)),	\
++			},							\
++			.constellations = DT_INST_PROP(inst, constellations),	\
++			.scan_mode = DT_INST_PROP(inst, scan_mode),		\
++			.result_fields = DT_INST_PROP(inst, result_fields),	\
++			.frequency_search_space =				\
++				DT_INST_PROP(inst, frequency_search_space),	\
++			.max_satellites = DT_INST_PROP(inst, max_satellites),	\
++		};								\
++										\
++	DEVICE_DT_INST_DEFINE(inst, lr11xx_gnss_dev_init, NULL, NULL,		\
++			      &lr11xx_gnss_config_##inst, POST_KERNEL,		\
++			      CONFIG_LORA_INIT_PRIORITY, NULL);
++
++DT_INST_FOREACH_STATUS_OKAY(LR11XX_GNSS_DEV_DEFINE)
+diff --git a/drivers/mfd/CMakeLists.txt b/drivers/mfd/CMakeLists.txt
+index 50135ef12ef..a553fe34087 100644
+--- a/drivers/mfd/CMakeLists.txt
++++ b/drivers/mfd/CMakeLists.txt
+@@ -15,6 +15,7 @@ zephyr_library_sources_ifdef(CONFIG_MFD_BD8LB600FS mfd_bd8lb600fs.c)
+ zephyr_library_sources_ifdef(CONFIG_MFD_DS3231 mfd_ds3231.c)
+ zephyr_library_sources_ifdef(CONFIG_MFD_ITE_IT8801 mfd_ite_it8801.c)
+ zephyr_library_sources_ifdef(CONFIG_MFD_ITE_IT8801_ALTCTRL mfd_it8801_altctrl.c)
++zephyr_library_sources_ifdef(CONFIG_MFD_LR11XX mfd_lr11xx.c)
+ zephyr_library_sources_ifdef(CONFIG_MFD_MAX20335 mfd_max20335.c)
+ zephyr_library_sources_ifdef(CONFIG_MFD_MAX22017 mfd_max22017.c)
+ zephyr_library_sources_ifdef(CONFIG_MFD_MAX2221X mfd_max2221x.c)
+diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+index a443fbafa88..be4d9f3f088 100644
+--- a/drivers/mfd/Kconfig
++++ b/drivers/mfd/Kconfig
+@@ -28,6 +28,7 @@ source "drivers/mfd/Kconfig.bd8lb600fs"
+ source "drivers/mfd/Kconfig.ds3231"
+ source "drivers/mfd/Kconfig.it8801"
+ source "drivers/mfd/Kconfig.lpflexcomm"
++source "drivers/mfd/Kconfig.lr11xx"
+ source "drivers/mfd/Kconfig.max20335"
+ source "drivers/mfd/Kconfig.max22017"
+ source "drivers/mfd/Kconfig.max2221x"
+diff --git a/drivers/mfd/Kconfig.lr11xx b/drivers/mfd/Kconfig.lr11xx
+new file mode 100644
+index 00000000000..aef9ec0a22b
+--- /dev/null
++++ b/drivers/mfd/Kconfig.lr11xx
+@@ -0,0 +1,11 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++config MFD_LR11XX
++	bool "Semtech LR11xx shared parent helper"
++	depends on LORA_LR11XX_NATIVE
++	help
++	  Enable shared parent/child helper functions for Semtech LR11xx
++	  multi-function radios. The LoRa radio driver still owns the shared
++	  SPI/GPIO/HAL state, while child functions such as LR11xx GNSS use
++	  this helper to resolve and command the shared parent device.
+diff --git a/drivers/mfd/mfd_lr11xx.c b/drivers/mfd/mfd_lr11xx.c
+new file mode 100644
+index 00000000000..6643f7a445e
+--- /dev/null
++++ b/drivers/mfd/mfd_lr11xx.c
+@@ -0,0 +1,97 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++
++#include <zephyr/drivers/mfd/lr11xx.h>
++
++#include "../lora/native/lr11xx/lr11xx.h"
++
++const struct device *mfd_lr11xx_get_parent(const struct device *child_dev)
++{
++	const struct mfd_lr11xx_child_config *config;
++
++	if (child_dev == NULL || child_dev->config == NULL) {
++		return NULL;
++	}
++
++	config = child_dev->config;
++	if (config->magic != MFD_LR11XX_CHILD_CONFIG_MAGIC) {
++		return NULL;
++	}
++
++	return config->parent;
++}
++
++const struct device *mfd_lr11xx_resolve_parent(const struct device *dev)
++{
++	const struct device *parent = mfd_lr11xx_get_parent(dev);
++
++	return parent != NULL ? parent : dev;
++}
++
++int mfd_lr11xx_wait_busy(const struct device *dev, uint32_t timeout_ms)
++{
++	dev = mfd_lr11xx_resolve_parent(dev);
++	if (dev == NULL) {
++		return -ENODEV;
++	}
++
++	return lr11xx_hal_wait_busy(dev, timeout_ms);
++}
++
++int mfd_lr11xx_write_cmd(const struct device *dev, uint16_t opcode,
++			 const uint8_t *data, size_t len)
++{
++	dev = mfd_lr11xx_resolve_parent(dev);
++	if (dev == NULL) {
++		return -ENODEV;
++	}
++
++	return lr11xx_hal_write_cmd(dev, opcode, data, len);
++}
++
++int mfd_lr11xx_write_cmd_no_wait(const struct device *dev, uint16_t opcode,
++				 const uint8_t *data, size_t len)
++{
++	dev = mfd_lr11xx_resolve_parent(dev);
++	if (dev == NULL) {
++		return -ENODEV;
++	}
++
++	return lr11xx_hal_write_cmd_no_wait(dev, opcode, data, len);
++}
++
++int mfd_lr11xx_read_cmd(const struct device *dev, uint16_t opcode,
++			uint8_t *data, size_t len)
++{
++	dev = mfd_lr11xx_resolve_parent(dev);
++	if (dev == NULL) {
++		return -ENODEV;
++	}
++
++	return lr11xx_hal_read_cmd(dev, opcode, data, len);
++}
++
++int mfd_lr11xx_read_status(const struct device *dev, uint8_t stats[2],
++			   uint32_t *irq_status)
++{
++	dev = mfd_lr11xx_resolve_parent(dev);
++	if (dev == NULL) {
++		return -ENODEV;
++	}
++
++	return lr11xx_hal_read_status(dev, stats, irq_status);
++}
++
++int mfd_lr11xx_ensure_ready(const struct device *dev)
++{
++	dev = mfd_lr11xx_resolve_parent(dev);
++	if (dev == NULL) {
++		return -ENODEV;
++	}
++
++	return lr11xx_ensure_ready(dev);
++}
+diff --git a/dts/bindings/gnss/semtech,lr11xx-gnss.yaml b/dts/bindings/gnss/semtech,lr11xx-gnss.yaml
+new file mode 100644
+index 00000000000..c265ccf1b90
+--- /dev/null
++++ b/dts/bindings/gnss/semtech,lr11xx-gnss.yaml
+@@ -0,0 +1,60 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++title: Semtech LR11xx GNSS geolocation engine
++
++description: |
++  Semtech LR11xx GNSS geolocation engine child node. The LR1110/LR1120
++  GNSS block produces raw geolocation scan payloads for a solver rather
++  than generic Zephyr GNSS navigation fixes. The child node carries GNSS
++  scan defaults while the parent LR11xx device owns the shared SPI, reset,
++  BUSY, IRQ, RF switch, and power-management resources.
++
++compatible: "semtech,lr11xx-gnss"
++
++include: base.yaml
++
++properties:
++  constellations:
++    type: int
++    default: 3
++    description: |
++      Default LR11xx GNSS constellation mask for raw geolocation scans.
++      Bit 0 enables GPS and bit 1 enables BeiDou.
++
++  scan-mode:
++    type: int
++    default: 0
++    enum:
++      - 0
++      - 3
++    description: |
++      Default LR11xx GNSS scan mode. Use 0 for a single scan, or 3 for
++      one single scan followed by five fast scans.
++
++  result-fields:
++    type: int
++    default: 11
++    description: |
++      Default LR11xx GNSS result-field mask used by raw scan helpers.
++      The default matches Semtech's geolocation middleware:
++      Doppler enable, extended Doppler, and demodulate time.
++
++  frequency-search-space:
++    type: int
++    default: 0
++    enum:
++      - 0
++      - 1
++      - 2
++      - 3
++    description: |
++      Default LR11xx GNSS frequency search-space setting. Values are
++      0 = 250 Hz, 1 = 500 Hz, 2 = 1 kHz, and 3 = 2 kHz.
++
++  max-satellites:
++    type: int
++    default: 10
++    description: |
++      Default maximum number of satellites to request in LR11xx GNSS raw
++      geolocation scan results.
+diff --git a/include/zephyr/drivers/lora/lr11xx_gnss.h b/include/zephyr/drivers/lora/lr11xx_gnss.h
+new file mode 100644
+index 00000000000..688fb61309f
+--- /dev/null
++++ b/include/zephyr/drivers/lora/lr11xx_gnss.h
+@@ -0,0 +1,434 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_INCLUDE_DRIVERS_LORA_LR11XX_GNSS_H_
++#define ZEPHYR_INCLUDE_DRIVERS_LORA_LR11XX_GNSS_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <zephyr/device.h>
++#include <zephyr/drivers/mfd/lr11xx.h>
++#include <zephyr/kernel.h>
++#include <zephyr/sys/util.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LR11XX_GNSS_RAW_RESULT_MAX_SIZE 2820
++#define LR11XX_GNSS_CUMULATIVE_TIMING_SIZE 125
++#define LR11XX_GNSS_MAX_VISIBLE_SATELLITES 12
++#define LR11XX_GNSS_FULL_UPDATE_N_ALMANACS 128
++#define LR11XX_GNSS_SINGLE_ALMANAC_READ_SIZE 22
++#define LR11XX_GNSS_SINGLE_ALMANAC_WRITE_SIZE 20
++#define LR11XX_GNSS_FULL_ALMANAC_UPDATE_SIZE \
++	((LR11XX_GNSS_FULL_UPDATE_N_ALMANACS + 1) * LR11XX_GNSS_SINGLE_ALMANAC_WRITE_SIZE)
++#define LR11XX_GNSS_FULL_ALMANAC_READ_SIZE \
++	((LR11XX_GNSS_FULL_UPDATE_N_ALMANACS * LR11XX_GNSS_SINGLE_ALMANAC_READ_SIZE) + 4)
++enum lr11xx_gnss_constellation {
++	LR11XX_GNSS_CONSTELLATION_GPS = BIT(0),
++	LR11XX_GNSS_CONSTELLATION_BEIDOU = BIT(1),
++};
++
++enum lr11xx_gnss_search_mode {
++	LR11XX_GNSS_SEARCH_LOW_EFFORT = 0,
++	LR11XX_GNSS_SEARCH_MID_EFFORT = 1,
++	LR11XX_GNSS_SEARCH_HIGH_EFFORT = 2,
++};
++
++enum lr11xx_gnss_fetch_time_option {
++	LR11XX_GNSS_SEARCH_TOW = 0,
++	LR11XX_GNSS_SEARCH_TOW_WN = 1,
++	LR11XX_GNSS_SEARCH_TOW_WN_ROLLOVER = 2,
++};
++
++enum lr11xx_gnss_scan_mode {
++	LR11XX_GNSS_SCAN_SINGLE = 0,
++	LR11XX_GNSS_SCAN_SINGLE_AND_5_FAST = 3,
++};
++
++enum lr11xx_gnss_result_field {
++	LR11XX_GNSS_RESULT_DOPPLER_ENABLE = BIT(0),
++	LR11XX_GNSS_RESULT_DOPPLER_EXTENDED = BIT(1),
++	LR11XX_GNSS_RESULT_BIT_CHANGE = BIT(2),
++	LR11XX_GNSS_RESULT_DEMODULATE_TIME = BIT(3),
++	LR11XX_GNSS_RESULT_REMOVE_TIME_FROM_NAV = BIT(4),
++	LR11XX_GNSS_RESULT_REMOVE_ASSISTANCE_POSITION_FROM_NAV = BIT(5),
++};
++
++enum lr11xx_gnss_destination {
++	LR11XX_GNSS_DESTINATION_HOST = 0,
++	LR11XX_GNSS_DESTINATION_SOLVER = 1,
++	LR11XX_GNSS_DESTINATION_DMC = 2,
++	LR11XX_GNSS_DESTINATION_UNKNOWN = 0xff,
++};
++
++enum lr11xx_gnss_doppler_solver_error {
++	LR11XX_GNSS_DOPPLER_SOLVER_NO_ERROR = 0,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_RESIDUE_HIGH = 1,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_NOT_CONVERGED = 2,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_NOT_ENOUGH_SV = 3,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_ILL_MATRIX = 4,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_TIME_ERROR = 5,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_PARTIAL_ALMANAC_TOO_OLD = 6,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_NOT_CONSISTENT_WITH_HISTORY = 7,
++	LR11XX_GNSS_DOPPLER_SOLVER_ERROR_ALL_ALMANAC_TOO_OLD = 8,
++};
++
++enum lr11xx_gnss_host_status {
++	LR11XX_GNSS_HOST_OK = 0x00,
++	LR11XX_GNSS_HOST_UNEXPECTED_CMD = 0x01,
++	LR11XX_GNSS_HOST_UNIMPLEMENTED_CMD = 0x02,
++	LR11XX_GNSS_HOST_INVALID_PARAMETERS = 0x03,
++	LR11XX_GNSS_HOST_MESSAGE_SANITY_CHECK_ERROR = 0x04,
++	LR11XX_GNSS_HOST_IQ_CAPTURE_FAILED = 0x05,
++	LR11XX_GNSS_HOST_NO_TIME = 0x06,
++	LR11XX_GNSS_HOST_NO_SATELLITE_DETECTED = 0x07,
++	LR11XX_GNSS_HOST_ALMANAC_IN_FLASH_TOO_OLD = 0x08,
++	LR11XX_GNSS_HOST_ALMANAC_UPDATE_CRC_ERROR = 0x09,
++	LR11XX_GNSS_HOST_ALMANAC_UPDATE_FLASH_INTEGRITY_ERROR = 0x0a,
++	LR11XX_GNSS_HOST_ALMANAC_UPDATE_NOT_ALLOWED = 0x0c,
++	LR11XX_GNSS_HOST_ALMANAC_CRC_ERROR = 0x0d,
++	LR11XX_GNSS_HOST_ALMANAC_VERSION_NOT_SUPPORTED = 0x0e,
++	LR11XX_GNSS_HOST_NOT_ENOUGH_SV_FOR_NAV_MESSAGE = 0x10,
++	LR11XX_GNSS_HOST_TIME_DEMODULATION_FAILED = 0x11,
++	LR11XX_GNSS_HOST_ALMANAC_DEMODULATION_FAILED = 0x12,
++	LR11XX_GNSS_HOST_DETECTED_SV_DEACTIVATED = 0x13,
++	LR11XX_GNSS_HOST_ASSISTANCE_POSITION_POSSIBLY_WRONG = 0x14,
++	LR11XX_GNSS_HOST_SCAN_ABORTED = 0x15,
++	LR11XX_GNSS_HOST_NAV_MESSAGE_INTERVAL_TOO_LARGE = 0x16,
++};
++
++enum lr11xx_gnss_read_time_status {
++	LR11XX_GNSS_READ_TIME_OK = 0,
++	LR11XX_GNSS_READ_TIME_32K_STOPPED = 1,
++	LR11XX_GNSS_READ_TIME_WN_TOW_NOT_SET = 2,
++};
++
++enum lr11xx_gnss_week_number_rollover_status {
++	LR11XX_GNSS_WN_ROLLOVER_NEVER_SET = 0,
++	LR11XX_GNSS_WN_ROLLOVER_SET_BY_SCAN = 1,
++};
++
++enum lr11xx_gnss_context_error {
++	LR11XX_GNSS_CONTEXT_NO_ERROR = 0,
++	LR11XX_GNSS_CONTEXT_ALMANAC_TOO_OLD = 1,
++	LR11XX_GNSS_CONTEXT_UPDATE_CRC_MISMATCH = 2,
++	LR11XX_GNSS_CONTEXT_UPDATE_FLASH_MEMORY_INTEGRITY = 3,
++	LR11XX_GNSS_CONTEXT_ALMANAC_UPDATE_NOT_ALLOWED = 4,
++};
++
++enum lr11xx_gnss_almanac_status_code {
++	LR11XX_GNSS_ALMANAC_INTERNAL_ACCURACY_TOO_LOW = -4,
++	LR11XX_GNSS_ALMANAC_NO_TIME_SET = -3,
++	LR11XX_GNSS_ALMANAC_IMPOSSIBLE_TO_FIND_NEXT_TIME = -2,
++	LR11XX_GNSS_ALMANAC_NO_PAGE_ID_KNOWN = -1,
++	LR11XX_GNSS_ALMANAC_NO_SAT_TO_UPDATE = 0,
++	LR11XX_GNSS_ALMANAC_AT_LEAST_ONE_SAT_MUST_BE_UPDATED = 1,
++};
++
++enum lr11xx_gnss_demod_status_code {
++	LR11XX_GNSS_DEMOD_NO_BDS_ALMANAC_SV31_43 = -21,
++	LR11XX_GNSS_DEMOD_SV_SELECTED_FOR_DEMOD_LOST = -20,
++	LR11XX_GNSS_DEMOD_ALMANAC_DEMOD_ERROR = -19,
++	LR11XX_GNSS_DEMOD_WAKE_UP_AFTER_PREAMBLE = -18,
++	LR11XX_GNSS_DEMOD_20MS_REAL_TIME_FAILURE = -17,
++	LR11XX_GNSS_DEMOD_WAKE_UP_SYNC_FAILURE = -16,
++	LR11XX_GNSS_DEMOD_WEEK_NUMBER_NOT_VALIDATED = -15,
++	LR11XX_GNSS_DEMOD_NO_ACTIVATED_SAT_IN_SV_LIST = -14,
++	LR11XX_GNSS_DEMOD_SLEEP_TIME_TOO_LONG = -13,
++	LR11XX_GNSS_DEMOD_WRONG_TIME_OF_WEEK_DEMOD = -12,
++	LR11XX_GNSS_DEMOD_PREAMBLE_NOT_VALIDATED = -11,
++	LR11XX_GNSS_DEMOD_DISABLE = -10,
++	LR11XX_GNSS_DEMOD_EXTRACTION_FAILURE = -9,
++	LR11XX_GNSS_DEMOD_NO_BIT_CHANGE_FOUND_DURING_START_DEMOD = -8,
++	LR11XX_GNSS_DEMOD_NO_BIT_CHANGE_FOUND_DURING_MULTISCAN = -7,
++	LR11XX_GNSS_DEMOD_NO_SAT_FOUND = -6,
++	LR11XX_GNSS_DEMOD_WORD_SYNC_LOST = -5,
++	LR11XX_GNSS_DEMOD_NOT_ENOUGH_PARITY_CHECK_FOUND = -3,
++	LR11XX_GNSS_DEMOD_TOO_MANY_PARITY_CHECK_FOUND = -2,
++	LR11XX_GNSS_DEMOD_NO_PARITY_CHECK_FOUND = -1,
++	LR11XX_GNSS_DEMOD_WORD_SYNC_SEARCH_NOT_STARTED = 0,
++	LR11XX_GNSS_DEMOD_WORD_SYNC_POTENTIALLY_FOUND = 1,
++	LR11XX_GNSS_DEMOD_WORD_SYNC_FOUND = 2,
++	LR11XX_GNSS_DEMOD_TIME_OF_WEEK_FOUND = 3,
++	LR11XX_GNSS_DEMOD_WEEK_NUMBER_FOUND = 4,
++	LR11XX_GNSS_DEMOD_ALMANAC_FOUND_BUT_NOT_SAVED = 5,
++	LR11XX_GNSS_DEMOD_HALF_ALMANAC_FOUND_AND_SAVED = 6,
++	LR11XX_GNSS_DEMOD_ALMANAC_FOUND_AND_SAVED = 7,
++};
++
++enum lr11xx_gnss_frequency_search_space {
++	LR11XX_GNSS_FREQUENCY_SEARCH_SPACE_250_HZ = 0,
++	LR11XX_GNSS_FREQUENCY_SEARCH_SPACE_500_HZ = 1,
++	LR11XX_GNSS_FREQUENCY_SEARCH_SPACE_1_KHZ = 2,
++	LR11XX_GNSS_FREQUENCY_SEARCH_SPACE_2_KHZ = 3,
++};
++
++enum lr11xx_gnss_scan_mode_launched {
++	LR11XX_GNSS_LAST_SCAN_MODE_ASSISTED = 3,
++	LR11XX_GNSS_LAST_SCAN_MODE_AUTONOMOUS_NO_TIME_NO_AP = 4,
++	LR11XX_GNSS_LAST_SCAN_MODE_AUTONOMOUS_NO_AP = 5,
++	LR11XX_GNSS_LAST_SCAN_FETCH_TIME_OR_DOPPLER_SOLVER = 6,
++	LR11XX_GNSS_LAST_SCAN_ALMANAC_UPDATE = 7,
++	LR11XX_GNSS_LAST_SCAN_KEEP_SYNC = 8,
++	LR11XX_GNSS_LAST_SCAN_ALMANAC_UPDATE_1_CONSTELLATION = 9,
++	LR11XX_GNSS_LAST_SCAN_ALMANAC_UPDATE_2_CONSTELLATIONS = 10,
++};
++
++enum lr11xx_gnss_sv_type {
++	LR11XX_GNSS_SV_TYPE_MEO = 0,
++	LR11XX_GNSS_SV_TYPE_IGSO = 1,
++};
++
++const char *lr11xx_gnss_destination_name(enum lr11xx_gnss_destination destination);
++const char *lr11xx_gnss_host_status_name(enum lr11xx_gnss_host_status status);
++const char *lr11xx_gnss_time_status_name(enum lr11xx_gnss_read_time_status status);
++const char *lr11xx_gnss_context_error_name(enum lr11xx_gnss_context_error error);
++const char *lr11xx_gnss_almanac_status_name(enum lr11xx_gnss_almanac_status_code status);
++const char *lr11xx_gnss_demod_status_name(enum lr11xx_gnss_demod_status_code status);
++const char *lr11xx_gnss_scan_mode_launched_name(enum lr11xx_gnss_scan_mode_launched mode);
++const char *lr11xx_gnss_doppler_solver_error_name(
++	enum lr11xx_gnss_doppler_solver_error error);
++
++struct lr11xx_gnss_version {
++	uint8_t firmware;
++	uint8_t almanac;
++};
++
++struct lr11xx_gnss_time {
++	enum lr11xx_gnss_read_time_status error_code;
++	uint32_t gps_time_s;
++	uint32_t us_in_s;
++	uint32_t time_accuracy_us;
++};
++
++struct lr11xx_gnss_week_number_rollover {
++	enum lr11xx_gnss_week_number_rollover_status status;
++	uint8_t rollover;
++};
++
++struct lr11xx_gnss_context_status {
++	uint8_t firmware_version;
++	uint32_t global_almanac_crc;
++	enum lr11xx_gnss_context_error error_code;
++	bool almanac_update_gps;
++	bool almanac_update_beidou;
++	enum lr11xx_gnss_frequency_search_space frequency_search_space;
++};
++
++struct lr11xx_gnss_keep_sync_status {
++	uint8_t visible_satellites;
++	uint32_t time_elapsed_ms;
++};
++
++struct lr11xx_gnss_almanac_status {
++	enum lr11xx_gnss_almanac_status_code gps_status;
++	uint32_t next_gps_time_sat_to_update_ms;
++	uint8_t next_gps_nb_subframe_to_demodulate;
++	uint8_t next_gps_sat_id_to_update_in_sub_4;
++	uint8_t next_gps_sat_id_to_update_in_sub_5;
++	uint8_t next_gps_subframe_id_start;
++	uint8_t nb_sat_gps_to_update;
++	uint32_t sat_id_gps_to_update;
++	uint32_t sat_id_gps_activated;
++	enum lr11xx_gnss_almanac_status_code beidou_status;
++	uint32_t next_beidou_time_sat_to_update_ms;
++	uint8_t next_beidou_nb_subframe_to_demodulate;
++	uint8_t next_beidou_sat_id_to_update_in_sub_4;
++	uint8_t next_beidou_sat_id_to_update_in_sub_5;
++	uint8_t next_beidou_subframe_id_start;
++	uint8_t nb_sat_beidou_to_update;
++	uint32_t sat_id_beidou_to_update[2];
++	uint32_t sat_id_beidou_activated[2];
++	uint32_t sat_id_beidou_black_list[2];
++	uint8_t next_am_id;
++};
++
++struct lr11xx_gnss_demod_status {
++	enum lr11xx_gnss_demod_status_code status;
++	uint8_t info;
++};
++
++struct lr11xx_gnss_assistance_position {
++	int32_t latitude_deg_1e7;
++	int32_t longitude_deg_1e7;
++};
++
++struct lr11xx_gnss_detected_satellite {
++	uint8_t satellite_id;
++	uint8_t cnr;
++	int16_t doppler_hz;
++};
++
++struct lr11xx_gnss_visible_satellite {
++	uint8_t satellite_id;
++	int16_t doppler_hz;
++	int16_t doppler_error_hz;
++};
++
++struct lr11xx_gnss_scan_config {
++	enum lr11xx_gnss_search_mode search_mode;
++	enum lr11xx_gnss_scan_mode scan_mode;
++	uint8_t constellations;
++	uint8_t result_fields;
++	uint8_t max_satellites;
++	bool use_assistance_position;
++	struct lr11xx_gnss_assistance_position assistance_position;
++};
++
++struct lr11xx_gnss_scan_result {
++	uint8_t *raw;
++	uint16_t raw_size;
++	uint16_t raw_len;
++	enum lr11xx_gnss_destination destination;
++	uint8_t detected_satellites;
++};
++
++struct lr11xx_gnss_device_config {
++	struct mfd_lr11xx_child_config mfd;
++	uint8_t constellations;
++	enum lr11xx_gnss_scan_mode scan_mode;
++	uint8_t result_fields;
++	enum lr11xx_gnss_frequency_search_space frequency_search_space;
++	uint8_t max_satellites;
++};
++
++struct lr11xx_gnss_doppler_solver_result {
++	enum lr11xx_gnss_doppler_solver_error error_code;
++	uint8_t satellites_used;
++	uint16_t one_shot_latitude_raw;
++	uint16_t one_shot_longitude_raw;
++	uint16_t one_shot_accuracy_raw;
++	uint16_t one_shot_xtal_ppb;
++	uint16_t filtered_latitude_raw;
++	uint16_t filtered_longitude_raw;
++	uint16_t filtered_accuracy_raw;
++	uint16_t filtered_xtal_ppb;
++};
++
++int lr11xx_gnss_read_firmware_version(const struct device *dev,
++				       struct lr11xx_gnss_version *version);
++int lr11xx_gnss_read_supported_constellations(const struct device *dev,
++					      uint8_t *constellations);
++int lr11xx_gnss_read_constellations(const struct device *dev,
++				    uint8_t *constellations);
++int lr11xx_gnss_set_constellations(const struct device *dev, uint8_t constellations);
++int lr11xx_gnss_set_frequency_search_space(
++	const struct device *dev,
++	enum lr11xx_gnss_frequency_search_space frequency_search_space);
++int lr11xx_gnss_read_frequency_search_space(
++	const struct device *dev,
++	enum lr11xx_gnss_frequency_search_space *frequency_search_space);
++int lr11xx_gnss_read_rssi_test(const struct device *dev, int8_t *rssi_dbm);
++int lr11xx_gnss_set_assistance_position(const struct device *dev,
++					const struct lr11xx_gnss_assistance_position *position);
++int lr11xx_gnss_read_assistance_position(
++	const struct device *dev,
++	struct lr11xx_gnss_assistance_position *position);
++int lr11xx_gnss_get_nb_visible_satellites(
++	const struct device *dev,
++	uint32_t gps_time_s,
++	const struct lr11xx_gnss_assistance_position *position,
++	uint8_t constellation,
++	uint8_t *visible_satellites);
++int lr11xx_gnss_read_visible_satellites(
++	const struct device *dev,
++	struct lr11xx_gnss_visible_satellite *satellites,
++	uint8_t satellites_count);
++int lr11xx_gnss_set_time(const struct device *dev, uint32_t gps_time_s,
++			 uint16_t time_accuracy_ms);
++int lr11xx_gnss_reset_time(const struct device *dev);
++int lr11xx_gnss_reset_position(const struct device *dev);
++int lr11xx_gnss_read_week_number_rollover(
++	const struct device *dev,
++	struct lr11xx_gnss_week_number_rollover *week_number_rollover);
++int lr11xx_gnss_config_delay_reset_assistance_position(const struct device *dev,
++						       uint32_t delay_s);
++int lr11xx_gnss_read_delay_reset_assistance_position(const struct device *dev,
++						     uint32_t *delay_s);
++int lr11xx_gnss_fetch_time(const struct device *dev,
++			   enum lr11xx_gnss_search_mode search_mode,
++			   enum lr11xx_gnss_fetch_time_option option,
++			   k_timeout_t timeout);
++int lr11xx_gnss_read_time(const struct device *dev, struct lr11xx_gnss_time *time);
++int lr11xx_gnss_get_context_status(const struct device *dev,
++				   struct lr11xx_gnss_context_status *status);
++int lr11xx_gnss_read_almanac_status(const struct device *dev,
++				    struct lr11xx_gnss_almanac_status *status);
++int lr11xx_gnss_set_almanac_update(const struct device *dev, uint8_t constellations);
++int lr11xx_gnss_read_almanac_update(const struct device *dev, uint8_t *constellations);
++int lr11xx_gnss_config_almanac_update_period(const struct device *dev,
++					     uint8_t constellation,
++					     enum lr11xx_gnss_sv_type sv_type,
++					     uint16_t period_days);
++int lr11xx_gnss_read_almanac_update_period(const struct device *dev,
++					   uint8_t constellation,
++					   enum lr11xx_gnss_sv_type sv_type,
++					   uint16_t *period_days);
++int lr11xx_gnss_set_gps_satellite_search_mask(const struct device *dev,
++					      uint32_t gps_satellites_1_32);
++int lr11xx_gnss_set_beidou_satellite_search_mask(const struct device *dev,
++						 uint32_t beidou_satellites_1_32,
++						 uint32_t beidou_satellites_33_63);
++int lr11xx_gnss_get_sv_sync(const struct device *dev, uint8_t constellation,
++			    uint8_t *sv_sync_list, uint8_t sv_sync_list_size);
++int lr11xx_gnss_almanac_update(const struct device *dev, const uint8_t *blocks,
++			       uint16_t blocks_size);
++int lr11xx_gnss_read_almanac_per_satellites(const struct device *dev,
++					    uint8_t sv_id_start,
++					    uint8_t satellites_count,
++					    uint8_t *almanacs,
++					    uint16_t almanacs_size);
++int lr11xx_gnss_read_almanac_date_for_satellite(const struct device *dev,
++						uint8_t sv_id,
++						uint16_t *almanac_date);
++uint16_t lr11xx_gnss_compute_almanac_age(uint16_t almanac_date,
++					 uint16_t days_between_epoch_and_last_gps_rollover,
++					 uint16_t days_since_epoch);
++int lr11xx_gnss_almanac_update_from_sat(const struct device *dev,
++					uint8_t constellations,
++					enum lr11xx_gnss_search_mode search_mode,
++					k_timeout_t timeout);
++int lr11xx_gnss_read_keep_sync_status(const struct device *dev,
++				      uint8_t constellation,
++				      struct lr11xx_gnss_keep_sync_status *status);
++int lr11xx_gnss_push_solver_msg(const struct device *dev, const uint8_t *payload,
++				uint16_t payload_size);
++int lr11xx_gnss_push_dmc_msg(const struct device *dev, const uint8_t *payload,
++			     uint16_t payload_size);
++int lr11xx_gnss_read_demod_status(const struct device *dev,
++				  struct lr11xx_gnss_demod_status *status);
++int lr11xx_gnss_read_cumulative_timing(const struct device *dev,
++				       uint8_t *buffer,
++				       uint16_t buffer_size);
++int lr11xx_gnss_read_result_size(const struct device *dev, uint16_t *result_size);
++int lr11xx_gnss_read_results(const struct device *dev, uint8_t *result_buffer,
++			     uint16_t result_buffer_size);
++int lr11xx_gnss_read_detected_satellites(const struct device *dev,
++					 struct lr11xx_gnss_detected_satellite *satellites,
++					 uint8_t satellites_size,
++					 uint8_t *satellites_count);
++int lr11xx_gnss_read_last_scan_mode_launched(
++	const struct device *dev,
++	enum lr11xx_gnss_scan_mode_launched *last_scan_mode);
++int lr11xx_gnss_read_doppler_solver_result(
++	const struct device *dev,
++	struct lr11xx_gnss_doppler_solver_result *solver_result);
++const struct lr11xx_gnss_device_config *lr11xx_gnss_get_device_config(
++	const struct device *gnss_dev);
++const struct device *lr11xx_gnss_get_parent(const struct device *gnss_dev);
++int lr11xx_gnss_scan(const struct device *dev,
++		     const struct lr11xx_gnss_scan_config *config,
++		     struct lr11xx_gnss_scan_result *result,
++		     k_timeout_t timeout);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ZEPHYR_INCLUDE_DRIVERS_LORA_LR11XX_GNSS_H_ */
+diff --git a/include/zephyr/drivers/mfd/lr11xx.h b/include/zephyr/drivers/mfd/lr11xx.h
+new file mode 100644
+index 00000000000..34d7248896d
+--- /dev/null
++++ b/include/zephyr/drivers/mfd/lr11xx.h
+@@ -0,0 +1,43 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_INCLUDE_DRIVERS_MFD_LR11XX_H_
++#define ZEPHYR_INCLUDE_DRIVERS_MFD_LR11XX_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <zephyr/device.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define MFD_LR11XX_CHILD_CONFIG_MAGIC 0x4c313143U
++
++struct mfd_lr11xx_child_config {
++	uint32_t magic;
++	const struct device *parent;
++};
++
++const struct device *mfd_lr11xx_get_parent(const struct device *child_dev);
++const struct device *mfd_lr11xx_resolve_parent(const struct device *dev);
++
++int mfd_lr11xx_wait_busy(const struct device *dev, uint32_t timeout_ms);
++int mfd_lr11xx_write_cmd(const struct device *dev, uint16_t opcode,
++			 const uint8_t *data, size_t len);
++int mfd_lr11xx_write_cmd_no_wait(const struct device *dev, uint16_t opcode,
++				 const uint8_t *data, size_t len);
++int mfd_lr11xx_read_cmd(const struct device *dev, uint16_t opcode,
++			uint8_t *data, size_t len);
++int mfd_lr11xx_read_status(const struct device *dev, uint8_t stats[2],
++			   uint32_t *irq_status);
++int mfd_lr11xx_ensure_ready(const struct device *dev);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ZEPHYR_INCLUDE_DRIVERS_MFD_LR11XX_H_ */

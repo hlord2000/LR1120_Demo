@@ -1,0 +1,21 @@
+checkout-command: git checkout .
+clean-command: git clean -d -f -x
+patches:
+- author: Vdragon
+  date: '2026-05-27'
+  email: hidden@github.com
+  merge-pr: https://github.com/zephyrproject-rtos/zephyr/pull/109912
+  merge-status: true
+  module: zephyr
+  path: drivers-lora-Add-LR1121-native-driver-boards-ebyte-Add-E80-900MBL-01-boards-ebyte-Add-EoRa-HUB-900TB.patch
+  sha256sum: 570e4abf78fbafdf0f1a9aa611c0eb10a1be67646f4d844ed266dcfbc23824bf
+  upstreamable: true
+- author: Codex
+  date: '2026-06-22'
+  email: codex@local
+  merge-pr: null
+  merge-status: false
+  module: zephyr
+  path: drivers-lora-lr11xx-Add-LR1120-raw-GNSS-geolocation-support.patch
+  sha256sum: faa21910d1fef9347fc07eae025f7f6d15f821bf406e0a6380d1664a3475d0f1
+  upstreamable: true

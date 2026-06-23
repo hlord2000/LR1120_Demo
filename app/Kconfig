@@ -1,13 +1,256 @@
-# Copyright (c) 2021 Nordic Semiconductor ASA
 # SPDX-License-Identifier: Apache-2.0
-#
-# This file is the application Kconfig entry point. All application Kconfig
-# options can be defined here or included via other application Kconfig files.
-# You can browse these options using the west targets menuconfig (terminal) or
-# guiconfig (GUI).
 
-menu "Zephyr"
 source "Kconfig.zephyr"
+
+menu "LR1120 LoRa native-driver demo"
+
+config APP_LORA_RX
+	bool "Build as LoRa receiver"
+	help
+	  Build the demo as the SX1262 receiver instead of the default
+	  LR1120 transmitter.
+
+config APP_LR1120_GNSS_SCAN
+	bool "Run one LR1120 raw GNSS scan"
+	depends on LORA_LR11XX_NATIVE_GNSS
+	help
+	  Use the LR1120 geolocation block to run a raw GNSS scan and log
+	  the payload returned by the radio.
+
+config APP_LR1120_GNSS_CONSTELLATIONS_OVERRIDE
+	int "LR1120 GNSS constellation override mask"
+	depends on APP_LR1120_GNSS_SCAN
+	range 0 3
+	default 0
+	help
+	  Optional constellation mask override. Use 0 to keep the devicetree
+	  setting, 1 for GPS only, 2 for BeiDou only, or 3 for GPS + BeiDou.
+	  GPS only is the useful no-cloud path for satellite almanac demod
+	  because public YUMA/SEM almanacs are GPS-only and LR11xx can update
+	  its own GPS almanac format from broadcast data.
+
+config APP_LR1120_GNSS_SET_TIME
+	bool "Set LR1120 GPS time before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Seed the LR1120 GNSS engine with a GPS time before scanning. This is
+	  useful when a blind scan reports the host status no_time.
+
+config APP_LR1120_GNSS_FETCH_TIME
+	bool "Fetch LR1120 GPS time from satellites before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Ask the LR1120 GNSS engine to demodulate GPS time before running the
+	  raw geolocation scan. This mirrors the USP geolocation flow where a
+	  GNSS scan that has acquired time can then feed almanac demodulation.
+
+config APP_LR1120_GNSS_FETCH_TIME_OPTION
+	int "LR1120 fetch-time option"
+	depends on APP_LR1120_GNSS_FETCH_TIME
+	range 0 2
+	default 2
+	help
+	  LR1120 fetch-time option: 0 searches TOW, 1 searches TOW+week number,
+	  and 2 searches TOW+week number+rollover.
+
+config APP_LR1120_GNSS_PUSH_DMC
+	bool "Push a host-provided LR1120 DMC message before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Parse CONFIG_APP_LR1120_GNSS_DMC_HEX and send it to the LR1120 with
+	  the native driver's DMC-message command before the raw GNSS scan.
+	  This is the local test hook for Semtech geolocation-service/almanac
+	  messages that USP would normally receive over LoRaWAN downlinks.
+
+config APP_LR1120_GNSS_DMC_HEX
+	string "LR1120 DMC message as hex"
+	depends on APP_LR1120_GNSS_PUSH_DMC
+	default ""
+	help
+	  Hex encoded DMC message bytes. Separators such as spaces, colons,
+	  dashes, underscores, and 0x byte prefixes are accepted.
+
+config APP_LR1120_GNSS_PUSH_SOLVER
+	bool "Push a host-provided LR1120 solver message before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Parse CONFIG_APP_LR1120_GNSS_SOLVER_HEX and send it to the LR1120
+	  with the native driver's solver-message command before the raw GNSS
+	  scan. This is the local test hook for service responses that USP
+	  would normally route back to the LR11xx geolocation middleware.
+
+config APP_LR1120_GNSS_SOLVER_HEX
+	string "LR1120 solver message as hex"
+	depends on APP_LR1120_GNSS_PUSH_SOLVER
+	default ""
+	help
+	  Hex encoded solver message bytes. Separators such as spaces, colons,
+	  dashes, underscores, and 0x byte prefixes are accepted.
+
+config APP_LR1120_GNSS_FULL_ALMANAC_UPDATE
+	bool "Write a host-provided LR1120 full almanac image before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Include src/lr1120_full_almanac.inc and write that full almanac image
+	  into LR1120 flash before scanning. Generate the include file with
+	  scripts/make_lr1120_gnss_service_conf.py. This mirrors the legacy
+	  Semtech full_almanac_update application and is the direct local path
+	  for fixing almanac_in_flash_too_old.
+
+config APP_LR1120_GNSS_READ_ALMANAC_RECORDS
+	bool "Read LR1120 almanac records before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Read and print a small range of 22-byte LR1120 almanac records before
+	  the scan. This is a debug hook for proving that a full-almanac image
+	  was actually written into the radio flash.
+
+config APP_LR1120_GNSS_ALMANAC_READ_START
+	int "First LR1120 almanac record to read"
+	depends on APP_LR1120_GNSS_READ_ALMANAC_RECORDS
+	range 0 255
+	default 0
+	help
+	  First satellite/almanac record ID passed to the LR1120 read-almanac
+	  command.
+
+config APP_LR1120_GNSS_ALMANAC_READ_COUNT
+	int "Number of LR1120 almanac records to read"
+	depends on APP_LR1120_GNSS_READ_ALMANAC_RECORDS
+	range 1 16
+	default 4
+	help
+	  Number of 22-byte almanac records to print.
+
+config APP_LR1120_GNSS_VISIBLE_SATELLITES
+	bool "Predict LR1120 visible satellites before the scan"
+	depends on APP_LR1120_GNSS_SET_TIME
+	help
+	  Ask LR1120 to predict visible satellites and Doppler values from the
+	  configured GPS time and assistance position before the raw scan.
+
+config APP_LR1120_GNSS_KEEP_SYNC_STATUS
+	bool "Read LR1120 keep-sync status around almanac update"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Read the LR1120 keep-sync status for GPS and BeiDou before and after
+	  satellite almanac update. This mirrors the USP geolocation sample's
+	  almanac-demodulation progress visibility without pulling in LoRa
+	  Basics Modem.
+
+config APP_LR1120_GNSS_PERIODIC
+	bool "Run LR1120 GNSS scans periodically"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Repeat the LR1120 GNSS scan/update flow with a fixed delay between
+	  cycles. This mirrors the USP geolocation sample behavior where the
+	  application keeps scheduling GNSS work instead of doing a one-shot
+	  scan.
+
+config APP_LR1120_GNSS_SCAN_PERIOD_S
+	int "LR1120 GNSS periodic scan delay in seconds"
+	depends on APP_LR1120_GNSS_PERIODIC
+	range 1 86400
+	default 300
+	help
+	  Delay between the end of one GNSS scan/update cycle and the start of
+	  the next cycle. USP's geolocation sample uses five minutes.
+
+config APP_LR1120_GNSS_MAX_CYCLES
+	int "Maximum LR1120 GNSS periodic cycles"
+	depends on APP_LR1120_GNSS_PERIODIC
+	range 0 2147483647
+	default 0
+	help
+	  Maximum number of cycles to run. Zero means run forever, which is the
+	  useful mode for leaving a board outside until almanac/time/satellite
+	  state progresses.
+
+config APP_LR1120_GNSS_ASSISTANCE_POSITION
+	bool "Set LR1120 assistance position before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Seed the LR1120 GNSS engine with an assistance position before
+	  scanning and print the position read back from the radio.
+
+config APP_LR1120_GNSS_VISIBLE_CONSTELLATION
+	int "LR1120 visible-satellite constellation"
+	depends on APP_LR1120_GNSS_VISIBLE_SATELLITES
+	range 1 2
+	default 1
+	help
+	  Constellation to predict. Use 1 for GPS or 2 for BeiDou.
+
+config APP_LR1120_GNSS_ASSISTANCE_LATITUDE_DEG_1E7
+	int "LR1120 assistance latitude in degrees * 1e7"
+	depends on APP_LR1120_GNSS_ASSISTANCE_POSITION || APP_LR1120_GNSS_VISIBLE_SATELLITES
+	range -900000000 900000000
+	default 0
+	help
+	  Latitude used for visible-satellite prediction, in degrees multiplied
+	  by 10000000.
+
+config APP_LR1120_GNSS_ASSISTANCE_LONGITUDE_DEG_1E7
+	int "LR1120 assistance longitude in degrees * 1e7"
+	depends on APP_LR1120_GNSS_ASSISTANCE_POSITION || APP_LR1120_GNSS_VISIBLE_SATELLITES
+	range -1800000000 1800000000
+	default 0
+	help
+	  Longitude used for visible-satellite prediction, in degrees multiplied
+	  by 10000000.
+
+config APP_LR1120_GNSS_GPS_TIME
+	int "GPS time in seconds"
+	depends on APP_LR1120_GNSS_SET_TIME
+	range 0 2147483647
+	default 0
+	help
+	  GPS seconds since 1980-01-06 00:00:00, including GPS-UTC offset.
+
+config APP_LR1120_GNSS_TIME_ACCURACY_MS
+	int "GPS time accuracy in milliseconds"
+	depends on APP_LR1120_GNSS_SET_TIME
+	range 0 65535
+	default 10000
+	help
+	  Accuracy of CONFIG_APP_LR1120_GNSS_GPS_TIME in milliseconds.
+
+config APP_LR1120_GNSS_ASSISTANCE_RESET_DELAY_S
+	int "LR1120 assistance position reset delay in seconds"
+	depends on APP_LR1120_GNSS_ASSISTANCE_POSITION
+	range 0 16777215
+	default 0
+	help
+	  Optional delay configured with the LR1120 reset-assistance-position
+	  command. Zero leaves the current radio value unchanged.
+
+config APP_LR1120_GNSS_ALMANAC_UPDATE_FROM_SAT
+	bool "Run LR1120 satellite almanac update before the scan"
+	depends on APP_LR1120_GNSS_SCAN
+	help
+	  Ask the LR1120 to update GNSS almanac data from satellite broadcast
+	  before running the raw scan. This is useful when a scan reports stale
+	  or missing almanac data.
+
+config APP_LR1120_GNSS_WAIT_FOR_ALMANAC_SUBFRAME
+	bool "Wait for LR1120 almanac-update subframe before update"
+	depends on APP_LR1120_GNSS_ALMANAC_UPDATE_FROM_SAT
+	help
+	  Read LR1120 almanac status and sleep until the next scheduled
+	  almanac subframe before launching the satellite almanac update. This
+	  ports the timing behavior used by open-source LR11xx examples without
+	  needing a cloud-provided full almanac image.
+
+config APP_LR1120_GNSS_ALMANAC_SUBFRAME_WAIT_LIMIT_MS
+	int "Maximum LR1120 almanac subframe wait in milliseconds"
+	depends on APP_LR1120_GNSS_WAIT_FOR_ALMANAC_SUBFRAME
+	range 0 3600000
+	default 900000
+	help
+	  Upper bound for a single wait before launching a satellite almanac
+	  update. Zero disables the wait even when status reports a valid
+	  subframe delay.
+
 endmenu
 
 module = APP

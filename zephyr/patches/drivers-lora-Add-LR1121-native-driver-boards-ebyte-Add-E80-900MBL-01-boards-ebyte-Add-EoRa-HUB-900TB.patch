@@ -1,0 +1,4414 @@
+From 38bbc9b11d596228e4780e53476ee507590c862c Mon Sep 17 00:00:00 2001
+From: Camille BAUD <mail@massdriver.space>
+Date: Sun, 31 May 2026 08:51:59 +0200
+Subject: [PATCH 1/4] drivers: lora: Add LR11xx native driver
+
+Add a basic driver for LR1121
+
+Signed-off-by: Camille BAUD <mail@massdriver.space>
+---
+ drivers/lora/native/CMakeLists.txt         |    5 +-
+ drivers/lora/native/Kconfig                |    1 +
+ drivers/lora/native/lr11xx/CMakeLists.txt  |    9 +
+ drivers/lora/native/lr11xx/Kconfig         |   23 +
+ drivers/lora/native/lr11xx/lr11xx.c        | 1533 ++++++++++++++++++++
+ drivers/lora/native/lr11xx/lr11xx.h        |   75 +
+ drivers/lora/native/lr11xx/lr11xx_hal.c    |  408 ++++++
+ drivers/lora/native/lr11xx/lr11xx_hal.h    |  100 ++
+ drivers/lora/native/lr11xx/lr11xx_regs.h   |  289 ++++
+ dts/bindings/lora/semtech,lr1121.yaml      |   23 +
+ dts/bindings/lora/semtech,lr11xx-base.yaml |  121 ++
+ 11 files changed, 2586 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/lora/native/lr11xx/CMakeLists.txt
+ create mode 100644 drivers/lora/native/lr11xx/Kconfig
+ create mode 100644 drivers/lora/native/lr11xx/lr11xx.c
+ create mode 100644 drivers/lora/native/lr11xx/lr11xx.h
+ create mode 100644 drivers/lora/native/lr11xx/lr11xx_hal.c
+ create mode 100644 drivers/lora/native/lr11xx/lr11xx_hal.h
+ create mode 100644 drivers/lora/native/lr11xx/lr11xx_regs.h
+ create mode 100644 dts/bindings/lora/semtech,lr1121.yaml
+ create mode 100644 dts/bindings/lora/semtech,lr11xx-base.yaml
+
+diff --git a/drivers/lora/native/CMakeLists.txt b/drivers/lora/native/CMakeLists.txt
+index f69244f5468c4..0889dffdfa11a 100644
+--- a/drivers/lora/native/CMakeLists.txt
++++ b/drivers/lora/native/CMakeLists.txt
+@@ -1,4 +1,7 @@
+ # Copyright (c) 2026 Carlo Caione <ccaione@baylibre.com>
+ # SPDX-License-Identifier: Apache-2.0
+ 
+-add_subdirectory(sx126x)
++# zephyr-keep-sorted-start
++add_subdirectory_ifdef(CONFIG_LORA_LR11XX_NATIVE lr11xx)
++add_subdirectory_ifdef(CONFIG_LORA_SX126X_NATIVE sx126x)
++# zephyr-keep-sorted-stop
+diff --git a/drivers/lora/native/Kconfig b/drivers/lora/native/Kconfig
+index 18bae6b8aa41b..208a7f1160271 100644
+--- a/drivers/lora/native/Kconfig
++++ b/drivers/lora/native/Kconfig
+@@ -2,3 +2,4 @@
+ # SPDX-License-Identifier: Apache-2.0
+ 
+ rsource "sx126x/Kconfig"
++rsource "lr11xx/Kconfig"
+diff --git a/drivers/lora/native/lr11xx/CMakeLists.txt b/drivers/lora/native/lr11xx/CMakeLists.txt
+new file mode 100644
+index 0000000000000..90272d7370484
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/CMakeLists.txt
+@@ -0,0 +1,9 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++zephyr_library()
++
++zephyr_library_sources_ifdef(CONFIG_LORA_LR11XX_NATIVE
++  lr11xx.c
++  lr11xx_hal.c
++)
+diff --git a/drivers/lora/native/lr11xx/Kconfig b/drivers/lora/native/lr11xx/Kconfig
+new file mode 100644
+index 0000000000000..be6179cf7ebbd
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/Kconfig
+@@ -0,0 +1,23 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++config LORA_LR11XX_NATIVE
++	bool "Semtech LR11XX native driver (experimental)"
++	default y
++	depends on LORA_MODULE_BACKEND_NATIVE
++	depends on DT_HAS_SEMTECH_LR1121_ENABLED
++	select SPI
++	select GPIO
++	help
++	  Enable native driver for Semtech LR11xx LoRa transceivers.
++	  This is an experimental driver that does not depend on loramac-node
++	  or lora-basics-modem external modules.
++
++config LORA_LR11XX_NATIVE_SLEEP
++	bool "Sleep mode power management"
++	default y
++	depends on LORA_LR11XX_NATIVE
++	help
++	  Place the LR11xx radio into sleep mode when idle to reduce
++	  power consumption (~1.6 uA vs ~1.25 mA in standby). Disable
++	  to keep the radio in standby for faster response times.
+diff --git a/drivers/lora/native/lr11xx/lr11xx.c b/drivers/lora/native/lr11xx/lr11xx.c
+new file mode 100644
+index 0000000000000..a476384b1c93d
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx.c
+@@ -0,0 +1,1533 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++#include <zephyr/device.h>
++#include <zephyr/drivers/lora.h>
++#include <zephyr/sys/byteorder.h>
++
++#include "lr11xx.h"
++
++#include <zephyr/logging/log.h>
++LOG_MODULE_REGISTER(lr11xx, CONFIG_LORA_LOG_LEVEL);
++
++#define LR11XX_REST_STATE \
++	(IS_ENABLED(CONFIG_LORA_LR11XX_NATIVE_SLEEP) \
++	 ? LR11XX_STATE_SLEEP : LR11XX_STATE_IDLE)
++
++static int bandwidth_to_reg(enum lora_signal_bandwidth bw, uint8_t *reg)
++{
++	switch (bw) {
++	case BW_10_KHZ:
++		*reg = LR11XX_LORA_BW_10_4;
++		return 0;
++	case BW_15_KHZ:
++		*reg = LR11XX_LORA_BW_15_6;
++		return 0;
++	case BW_20_KHZ:
++		*reg = LR11XX_LORA_BW_20_8;
++		return 0;
++	case BW_31_KHZ:
++		*reg = LR11XX_LORA_BW_31_25;
++		return 0;
++	case BW_41_KHZ:
++		*reg = LR11XX_LORA_BW_41_7;
++		return 0;
++	case BW_62_KHZ:
++		*reg = LR11XX_LORA_BW_62_5;
++		return 0;
++	case BW_125_KHZ:
++		*reg = LR11XX_LORA_BW_125;
++		return 0;
++	case BW_250_KHZ:
++		*reg = LR11XX_LORA_BW_250;
++		return 0;
++	case BW_500_KHZ:
++		*reg = LR11XX_LORA_BW_500;
++		return 0;
++	case BW_200_KHZ:
++		*reg = LR11XX_LORA_BW_200;
++		return 0;
++	case BW_400_KHZ:
++		*reg = LR11XX_LORA_BW_400;
++		return 0;
++	case BW_800_KHZ:
++		*reg = LR11XX_LORA_BW_800;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int bandwidth_to_hz(enum lora_signal_bandwidth bw, uint32_t *bw_hz)
++{
++	switch (bw) {
++	case BW_10_KHZ:
++		*bw_hz = 10420;
++		return 0;
++	case BW_15_KHZ:
++		*bw_hz = 15630;
++		return 0;
++	case BW_20_KHZ:
++		*bw_hz = 20830;
++		return 0;
++	case BW_31_KHZ:
++		*bw_hz = 31250;
++		return 0;
++	case BW_41_KHZ:
++		*bw_hz = 41670;
++		return 0;
++	case BW_62_KHZ:
++		*bw_hz = 62500;
++		return 0;
++	case BW_125_KHZ:
++		*bw_hz = 125000;
++		return 0;
++	case BW_250_KHZ:
++		*bw_hz = 250000;
++		return 0;
++	case BW_500_KHZ:
++		*bw_hz = 500000;
++		return 0;
++	case BW_200_KHZ:
++		*bw_hz = 203000;
++		return 0;
++	case BW_400_KHZ:
++		*bw_hz = 406000;
++		return 0;
++	case BW_800_KHZ:
++		*bw_hz = 812000;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static bool should_enable_ldro(enum lora_datarate sf, enum lora_signal_bandwidth bw,
++			       const struct lr11xx_hal_config *config)
++{
++	uint32_t bw_hz;
++	int ret;
++
++	if (config->force_ldro) {
++		return true;
++	}
++
++	ret = bandwidth_to_hz(bw, &bw_hz);
++	__ASSERT_NO_MSG(ret == 0);
++	/* Symbol time = 2^SF / BW (in seconds) */
++	/* 16.38 ms = 16380 us */
++	/* 2^SF / BW > 0.01638 => 2^SF * 1000000 / BW > 16380 */
++	uint32_t symbol_time_us = ((1 << sf) * 1000000UL) / bw_hz;
++
++	return symbol_time_us > 16380;
++}
++
++static int lr11xx_validate_config(const struct lora_modem_config *config)
++{
++	uint8_t bw_reg;
++
++	/* Can use those bandwidths with 2.4GHz, but not with Sub-GHz */
++	if (config->bandwidth == BW_200_KHZ || config->bandwidth == BW_400_KHZ
++	    || config->bandwidth == BW_800_KHZ) {
++		if (config->frequency < LR11XX_SUBGHZ_THRESHOLD) {
++			return -EINVAL;
++		}
++	}
++
++	if (bandwidth_to_reg(config->bandwidth, &bw_reg) < 0) {
++		LOG_ERR("Unsupported bandwidth: %d kHz", config->bandwidth);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int lr11xx_set_standby(const struct device *dev, uint8_t mode)
++{
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_STANDBY, &mode, 1);
++}
++
++static int lr11xx_set_regulator_mode(const struct device *dev, uint8_t mode)
++{
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_REGULATOR_MODE, &mode, 1);
++}
++
++static int lr11xx_set_packet_type(const struct device *dev, uint8_t type)
++{
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_PACKET_TYPE, &type, 1);
++}
++
++/* IRQ1: DIO9, IRQ2: DIO11 */
++static int lr11xx_set_dio_irq_params(const struct device *dev,
++				     uint32_t irq1_mask, uint32_t irq2_mask)
++{
++	uint8_t buf[LR11XX_IRQ_SIZE*2];
++
++	sys_put_be32(irq1_mask, &buf[0]);
++	sys_put_be32(irq2_mask, &buf[LR11XX_IRQ_SIZE]);
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_DIO_IRQ_PARAMS, buf, LR11XX_IRQ_SIZE*2);
++}
++
++static int lr11xx_clear_irq_status(const struct device *dev, uint32_t mask)
++{
++	uint8_t buf[LR11XX_IRQ_SIZE];
++
++	sys_put_be32(mask, buf);
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_CLEAR_IRQ, buf, LR11XX_IRQ_SIZE);
++}
++
++static int lr11xx_clear_errors(const struct device *dev)
++{
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_CLEAR_ERRORS, NULL, 0);
++}
++
++static int lr11xx_get_errors(const struct device *dev, uint16_t *errors)
++{
++	uint8_t buf[2];
++	int ret;
++
++	ret = lr11xx_hal_read_cmd(dev, LR11XX_CMD_GET_ERRORS, buf, 2);
++	if (ret != 0) {
++		return ret;
++	}
++
++	*errors = (uint16_t)buf[0] << 8 | (uint16_t)buf[1];
++
++	return ret;
++}
++
++static int lr11xx_configure_tcxo(const struct device *dev, uint8_t voltage, uint32_t timeout_ms)
++{
++	uint32_t timeout = LR11XX_MS_TO_TIMEOUT(timeout_ms);
++	uint8_t buf[4];
++
++	buf[0] = voltage;
++	sys_put_be24(timeout, &buf[1]);
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_TCXO_MODE, buf, 4);
++}
++
++static int lr11xx_calibrate(const struct device *dev, uint8_t mask)
++{
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_CALIBRATE, &mask, 1);
++}
++
++static int lr11xx_calibrate_image(const struct device *dev, uint32_t freq)
++{
++	uint8_t buf[2];
++	uint32_t freq_mhz = freq / MHZ(1);
++
++	/* Pick a range + and - roughly 10 MHz since we recalibrate at each frequency changes */
++	buf[0] = (freq_mhz - 10) / 4;
++	buf[1] = DIV_ROUND_UP((freq_mhz + 10), 4);
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_CALIBRATE_IMAGE, buf, 2);
++}
++
++static int lr11xx_set_rf_frequency(const struct device *dev, uint32_t freq)
++{
++	uint8_t buf[4];
++
++	sys_put_be32(freq, buf);
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_RF_FREQUENCY, buf, 4);
++}
++
++static int lr11xx_set_modulation_params(const struct device *dev,
++					uint8_t sf, uint8_t bw, uint8_t cr,
++					bool ldro)
++{
++	uint8_t buf[4] = { sf, bw, cr, ldro };
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_MODULATION_PARAMS, buf, 4);
++}
++
++static int lr11xx_set_packet_params(const struct device *dev,
++				    uint16_t preamble_len, uint8_t header_type,
++				    uint8_t payload_len, uint8_t crc_mode,
++				    uint8_t invert_iq)
++{
++	uint8_t buf[6];
++
++	sys_put_be16(preamble_len, &buf[0]);
++	buf[2] = header_type;
++	buf[3] = payload_len;
++	buf[4] = crc_mode;
++	buf[5] = invert_iq;
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_PACKET_PARAMS, buf, 6);
++}
++
++static int lr11xx_set_sync_word(const struct device *dev, const struct lora_modem_config *config)
++{
++	uint8_t sync_word;
++
++	if (config->sync_word != 0) {
++		sync_word = config->sync_word;
++	} else {
++		sync_word = config->public_network ? LR11XX_LORA_SYNC_WORD_PUBLIC
++						   : LR11XX_LORA_SYNC_WORD_PRIVATE;
++	}
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_LORA_SYNCWORD, &sync_word, 1);
++}
++
++static int lr11xx_set_tx(const struct device *dev, uint32_t timeout_ms)
++{
++	uint32_t timeout = LR11XX_MS_TO_TIMEOUT(timeout_ms);
++	uint8_t buf[3];
++
++	sys_put_be24(timeout, buf);
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_TX, buf, 3);
++}
++
++static int lr11xx_set_stop_timer_on_preamble(const struct device *dev,
++					    bool enable)
++{
++	uint8_t val = enable;
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_STOP_TIMEOUT_ON_PREAMBLE,
++				    &val, 1);
++}
++
++static int lr11xx_set_rx_duty_cycle(const struct device *dev,
++				    uint32_t rx_period, uint32_t sleep_period)
++{
++	uint8_t buf[7];
++	int ret;
++
++	sys_put_be24(rx_period, &buf[0]);
++	sys_put_be24(sleep_period, &buf[3]);
++	/* Mode = RX mode, not CAD mode */
++	buf[6] = 0;
++
++	ret = lr11xx_set_stop_timer_on_preamble(dev, true);
++	if (ret < 0) {
++		return ret;
++	}
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_RX_DUTY_CYCLE, buf, 7);
++}
++
++static int lr11xx_set_rx(const struct device *dev, uint32_t timeout_ms)
++{
++	uint32_t timeout;
++
++	if (timeout_ms == 0) {
++		timeout = LR11XX_RX_TIMEOUT_CONTINUOUS;
++	} else {
++		timeout = LR11XX_MS_TO_TIMEOUT(timeout_ms);
++	}
++
++	uint8_t buf[3];
++
++	sys_put_be24(timeout, buf);
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_RX, buf, 3);
++}
++
++static int lr11xx_get_rx_buffer_status(const struct device *dev,
++				       uint8_t *payload_len, uint8_t *offset)
++{
++	uint8_t buf[2];
++	int ret;
++
++	ret = lr11xx_hal_read_cmd(dev, LR11XX_CMD_GET_RX_BUFFER_STATUS, buf, 2);
++	if (ret == 0) {
++		*payload_len = buf[0];
++		*offset = buf[1];
++	}
++
++	return ret;
++}
++
++static int lr11xx_get_packet_status(const struct device *dev,
++				    int16_t *rssi, int8_t *snr)
++{
++	uint8_t buf[3];
++	int ret;
++
++	ret = lr11xx_hal_read_cmd(dev, LR11XX_CMD_GET_PACKET_STATUS, buf, 3);
++	if (ret == 0) {
++		/* RSSI is -value/2 dBm */
++		*rssi = -((int16_t)buf[0] >> 1);
++		/* SNR is value/4 dB (signed) */
++		*snr = ((int8_t)buf[1]) >> 2;
++	}
++
++	return ret;
++}
++
++static int lr11xx_set_lf_clk(const struct device *dev, enum lr11xx_lf_clock clk)
++{
++	uint8_t buf = clk | (1U << 2);
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_CONFIG_LF_CLOCK, &buf, 1);
++}
++
++static int lr11xx_configure_rf_switches(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	uint8_t buf[8] = { config->rfsw.enable, config->rfsw.standby, config->rfsw.rx,
++		config->rfsw.tx, config->rfsw.tx_hp, config->rfsw.tx_hf, config->rfsw.gnss,
++		config->rfsw.wifi };
++
++	if (config->rfsw.enable == 0) {
++		return 0;
++	}
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_DIO_AS_RF_SWITCH, buf, 8);
++}
++
++static int lr11xx_set_rfsw_pulls_sleep(const struct device *dev, bool yes)
++{
++	uint8_t buf = yes ? 0x1 : 0x0;
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_DRIVE_DIO_SLEEP_MODE, &buf, 1);
++}
++
++static int lr11xx_chip_init(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	uint8_t version_buf[4];
++	uint16_t errors;
++	int ret;
++
++	/* Hardware reset */
++	ret = lr11xx_hal_reset(dev);
++	if (ret < 0) {
++		LOG_ERR("Reset failed: %d", ret);
++		return ret;
++	}
++
++	/* Set standby mode */
++	ret = lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++	if (ret < 0) {
++		LOG_ERR("Set standby failed: %d", ret);
++		return ret;
++	}
++
++	ret = lr11xx_clear_errors(dev);
++	if (ret != 0) {
++		LOG_ERR("Failed clearing errors: %d", ret);
++		return ret;
++	}
++
++	ret = lr11xx_hal_read_cmd(dev, LR11XX_CMD_GET_VERSION, version_buf, 4);
++	if (ret < 0) {
++		LOG_ERR("Fetch version failed: %d", ret);
++		return ret;
++	}
++
++	if (config->variant != version_buf[1]) {
++		LOG_ERR("HW use case (%x) doesn't match variant configured (%x)",
++			version_buf[1], config->variant);
++		return -ENODEV;
++	}
++
++	/* Pre-0x303 version LR1110 */
++	if ((version_buf[2] < 0x03 || (version_buf[2] == 0x3 && version_buf[3] < 0x03))
++	    && config->variant == LR11XX_LR1110) {
++		LOG_ERR("Please upgrade chip firmware: changing sync word is unsupported");
++		return -ENODEV;
++	}
++
++	/* Set regulator mode */
++	ret = lr11xx_set_regulator_mode(dev, config->use_dcdc ?
++					LR11XX_REGULATOR_DCDC : LR11XX_REGULATOR_LDO);
++	if (ret < 0) {
++		LOG_ERR("Set regulator failed: %d", ret);
++		return ret;
++	}
++
++	ret = lr11xx_configure_rf_switches(dev);
++	if (ret < 0) {
++		LOG_ERR("Configuring RF switches failed: %d", ret);
++		return ret;
++	}
++
++	ret = lr11xx_set_lf_clk(dev, config->lf_clk);
++	if (ret < 0) {
++		LOG_ERR("Configuring LF clock failed: %d", ret);
++		return ret;
++	}
++
++	ret = lr11xx_get_errors(dev, &errors);
++	if (ret != 0) {
++		LOG_ERR("Failed fetching errors: %d", ret);
++		return ret;
++	}
++
++	if (errors != 0) {
++		LOG_ERR("There were errors initializing: %x", errors);
++		return -EIO;
++	}
++
++	/* Configure TCXO if enabled */
++	if (config->tcxo_voltage < LR11XX_NO_TCXO) {
++		ret = lr11xx_configure_tcxo(dev, config->tcxo_voltage,
++					    config->tcxo_startup_delay_ms);
++		if (ret < 0) {
++			LOG_ERR("Set TCXO failed: %d", ret);
++			return ret;
++		}
++
++		/* Run full calibration after TCXO setup */
++
++		ret = lr11xx_clear_errors(dev);
++		if (ret != 0) {
++			LOG_ERR("Failed clearing errors: %d", ret);
++			return ret;
++		}
++
++		ret = lr11xx_calibrate(dev, LR11XX_CALIBRATE_ALL);
++		if (ret < 0) {
++			LOG_ERR("Calibration failed: %d", ret);
++			return ret;
++		}
++
++		ret = lr11xx_get_errors(dev, &errors);
++		if (ret != 0) {
++			LOG_ERR("Failed fetching errors: %d", ret);
++			return ret;
++		}
++
++		if (errors != 0) {
++			LOG_ERR("There were errors calibrating: %x", errors);
++			return -EIO;
++		}
++	}
++
++	/* Save power in sleep mode */
++	ret = lr11xx_set_rfsw_pulls_sleep(dev, true);
++	if (ret < 0) {
++		LOG_ERR("Failed to set sleep pulls: %d", ret);
++		return ret;
++	}
++
++	/* Set packet type to LoRa */
++	ret = lr11xx_set_packet_type(dev, LR11XX_PACKET_TYPE_LORA);
++	if (ret < 0) {
++		LOG_ERR("Set packet type failed: %d", ret);
++		return ret;
++	}
++
++	/* Configure IRQs on IRQ1: TX done, RX done, timeout */
++	uint16_t irq_mask = LR11XX_IRQ_TX_DONE | LR11XX_IRQ_RX_DONE |
++			    LR11XX_IRQ_RX_TX_TIMEOUT | LR11XX_IRQ_CRC_ERR;
++	ret = lr11xx_set_dio_irq_params(dev, irq_mask, 0);
++	if (ret < 0) {
++		LOG_ERR("Set IRQ params failed: %d", ret);
++		return ret;
++	}
++
++	/* Clear any pending IRQs */
++	ret = lr11xx_clear_irq_status(dev, LR11XX_IRQ_ALL);
++	if (ret < 0) {
++		LOG_ERR("Clear IRQ failed: %d", ret);
++		return ret;
++	}
++
++#if CONFIG_LORA_LOG_LEVEL >= LOG_LEVEL_INF
++	char *lr11x_str;
++
++	switch (config->variant) {
++	case LR11XX_LR1110:
++		lr11x_str = "LR1110";
++		break;
++	case LR11XX_LR1120:
++		lr11x_str = "LR1120";
++		break;
++	case LR11XX_LR1121:
++		lr11x_str = "LR1121";
++		break;
++	default:
++		lr11x_str = "Unknown LR11xx";
++	};
++	LOG_INF("%s initialized with HW version %x and FW version %x%02x", lr11x_str,
++		version_buf[0], version_buf[2], version_buf[3]);
++#endif
++	return 0;
++}
++
++static void lr11xx_irq_callback(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++
++	k_work_submit(&data->irq_work);
++}
++
++static int lr11xx_set_sleep(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++	uint8_t cfg[5] = { LR11XX_SLEEP_WARM_START, 0x00, 0x00, 0x00, 0x00};
++	int ret;
++
++	if (!IS_ENABLED(CONFIG_LORA_LR11XX_NATIVE_SLEEP)) {
++		atomic_set(&data->state, LR11XX_STATE_IDLE);
++		return 0;
++	}
++
++	if (atomic_get(&data->state) == LR11XX_STATE_SLEEP) {
++		return 0;
++	}
++
++	lr11xx_hal_set_irq_callback(dev, NULL);
++
++	/* No timeout, 32k is disabled so prevent waiting on XTAL */
++	ret = lr11xx_set_lf_clk(dev, LR11XX_LF_CLOCK_RC);
++	if (ret != 0) {
++		LOG_ERR("Failed to set LF clock for sleep");
++		return ret;
++	}
++
++	ret = lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_SLEEP, cfg, sizeof(cfg));
++	if (ret == 0) {
++		atomic_set(&data->state, LR11XX_STATE_SLEEP);
++	}
++
++	return ret;
++}
++
++static int lr11xx_ensure_ready(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	int ret;
++
++	/* Re-enable interrupt */
++	ret = lr11xx_hal_set_irq_callback(dev, lr11xx_irq_callback);
++	if (ret < 0) {
++		return ret;
++	}
++
++	if (!IS_ENABLED(CONFIG_LORA_LR11XX_NATIVE_SLEEP)) {
++		return 0;
++	}
++
++	ret = lr11xx_hal_wakeup(dev);
++	if (ret != 0) {
++		return ret;
++	}
++
++	ret = lr11xx_set_lf_clk(dev, config->lf_clk);
++	if (ret != 0) {
++		LOG_ERR("Failed to restore LF clock");
++		return ret;
++	}
++
++	return ret;
++}
++
++static void lr11xx_handle_irq_tx_done(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++	struct lr11xx_tx_result result = { .status = 0 };
++
++	LOG_DBG("TX done");
++	lr11xx_set_sleep(dev);
++
++	if (data->tx_async_signal != NULL) {
++		k_poll_signal_raise(data->tx_async_signal, 0);
++		data->tx_async_signal = NULL;
++	}
++	k_msgq_put(&data->tx_msgq, &result, K_NO_WAIT);
++}
++
++static void lr11xx_rx_restart(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++
++	if (atomic_get(&data->state) == LR11XX_STATE_RX_DUTY_CYCLE) {
++		int ret;
++
++		ret = lr11xx_set_rx_duty_cycle(dev,
++					       data->duty_cycle.rx_period,
++					       data->duty_cycle.sleep_period);
++		if (ret < 0) {
++			data->rx_cb = NULL;
++			data->rx_cb_user_data = NULL;
++			atomic_set(&data->state, LR11XX_REST_STATE);
++			lr11xx_set_sleep(dev);
++		}
++	} else {
++		lr11xx_set_rx(dev, 0);
++	}
++}
++
++static void lr11xx_handle_irq_rx_done(const struct device *dev, uint32_t irq_status)
++{
++	struct lr11xx_data *data = dev->data;
++	struct lr11xx_rx_result result = { 0 };
++	uint8_t payload_len = 0, offset = 0;
++	int ret;
++
++	/* Get received packet info */
++	ret = lr11xx_get_rx_buffer_status(dev, &payload_len, &offset);
++	if (ret < 0) {
++		LOG_ERR("Failed to get RX buffer status");
++		result.status = ret;
++		goto out;
++	}
++
++	lr11xx_get_packet_status(dev, &result.rssi, &result.snr);
++
++	if (irq_status & LR11XX_IRQ_CRC_ERR) {
++		LOG_WRN("CRC error");
++		result.status = -EIO;
++		goto out;
++	}
++
++	result.len = MIN(payload_len, sizeof(data->rx_buf));
++	ret = lr11xx_hal_read_buffer(dev, offset, data->rx_buf, result.len);
++	if (ret < 0) {
++		LOG_ERR("Failed to read RX buffer");
++		result.status = ret;
++		goto out;
++	}
++
++	result.status = result.len;
++	LOG_DBG("RX done: %d bytes, RSSI=%d, SNR=%d",
++		result.len, result.rssi, result.snr);
++
++out:
++	if (data->rx_cb == NULL) {
++		lr11xx_set_sleep(dev);
++		k_msgq_put(&data->rx_msgq, &result, K_NO_WAIT);
++		return;
++	}
++
++	/* Async mode: deliver valid packets, drop errors silently */
++	if (result.status > 0) {
++		data->rx_cb(dev, data->rx_buf, result.len,
++			    result.rssi, result.snr,
++			    data->rx_cb_user_data);
++	}
++
++	/* Restart reception unless the callback stopped it */
++	if (data->rx_cb != NULL) {
++		lr11xx_rx_restart(dev);
++	}
++}
++
++static void lr11xx_handle_irq_timeout(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++
++	LOG_DBG("Timeout");
++
++	if (atomic_get(&data->state) == LR11XX_STATE_RX_DUTY_CYCLE) {
++		/*
++		 * Preamble was detected but full packet reception failed.
++		 * The radio fell back to STDBY_RC — restart the duty cycle.
++		 */
++		lr11xx_rx_restart(dev);
++		return;
++	}
++
++	lr11xx_set_sleep(dev);
++
++	if (data->tx_async_signal != NULL) {
++		struct lr11xx_tx_result result = { .status = -ETIMEDOUT };
++
++		k_poll_signal_raise(data->tx_async_signal, -ETIMEDOUT);
++		data->tx_async_signal = NULL;
++		k_msgq_put(&data->tx_msgq, &result, K_NO_WAIT);
++	} else if (data->rx_cb == NULL) {
++		/* Sync RX timeout */
++		struct lr11xx_rx_result result = { .status = -EAGAIN };
++
++		k_msgq_put(&data->rx_msgq, &result, K_NO_WAIT);
++	}
++}
++
++static void lr11xx_irq_work_handler(struct k_work *work)
++{
++	struct lr11xx_data *data = CONTAINER_OF(work, struct lr11xx_data, irq_work);
++	const struct device *dev = data->dev;
++	uint32_t irq_status = 0;
++	int ret;
++
++	ret = lr11xx_hal_read_status(dev, NULL, &irq_status);
++	if (ret < 0) {
++		LOG_ERR("Failed to get IRQ status");
++		return;
++	}
++
++	LOG_DBG("IRQ status: 0x%08x", irq_status);
++
++	/* Clear handled IRQs */
++	lr11xx_clear_irq_status(dev, irq_status);
++
++	if (irq_status & LR11XX_IRQ_TX_DONE) {
++		lr11xx_handle_irq_tx_done(dev);
++	}
++
++	if (irq_status & LR11XX_IRQ_RX_DONE) {
++		lr11xx_handle_irq_rx_done(dev, irq_status);
++	}
++
++	if (irq_status & LR11XX_IRQ_RX_TX_TIMEOUT) {
++		lr11xx_handle_irq_timeout(dev);
++	}
++
++	/* Re-enable the interrupt for the next event (unless sleeping) */
++	if (atomic_get(&data->state) != LR11XX_REST_STATE) {
++		lr11xx_hal_irq_enable(dev);
++	}
++}
++
++static int lr11xx_configure_tx_params(const struct device *dev, int8_t power,
++				      uint32_t frequency, uint8_t ramp_time)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	int8_t tx_power;
++	uint8_t buf[4];
++	int ret;
++
++	if (config->variant == LR11XX_LR1121) {
++		if (frequency > LR11XX_SUBGHZ_THRESHOLD) {
++			tx_power = CLAMP(power, LR1121_MIN_POWER_HF, LR1121_MAX_POWER_HF);
++			buf[0] = LR11XX_PA_HF;
++			buf[1] = 0x0;
++			buf[2] = LR1121_PA_DUTY_CYCLE_HF;
++			buf[3] = 0x4;
++		} else {
++			tx_power = CLAMP(power, LR1121_MIN_POWER_LF, LR1121_MAX_POWER_LF);
++			/* LP PA */
++			if (tx_power <= LR1121_LF_PA_THRESHOLD) {
++				buf[0] = LR11XX_PA_LP;
++				buf[1] = 0x0;
++				buf[2] = LR1121_PA_DUTY_CYCLE_LF;
++				buf[3] = 0x4;
++			/* HP PA */
++			} else {
++				buf[0] = LR11XX_PA_HP;
++				buf[1] = 0x1;
++				buf[2] = LR1121_PA_DUTY_CYCLE_LF;
++				buf[3] = 0x7;
++			}
++		}
++		ret = lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_PA_CONFIG, buf, 4);
++		if (ret < 0) {
++			return ret;
++		}
++	} else {
++		return -ENOTSUP;
++	}
++
++	buf[0] = (uint8_t)tx_power;
++	buf[1] = ramp_time;
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_TX_PARAMS, buf, 2);
++}
++
++static int lr11xx_set_rx_boosted(const struct device *dev, bool boosted)
++{
++	uint8_t val = boosted ? 1U : 0U;
++
++	return lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_RX_BOOSTED, &val, 1);
++}
++
++static int lr11xx_lora_config(const struct device *dev,
++			      const struct lora_modem_config *config)
++{
++	struct lr11xx_data *data = dev->data;
++	const struct lr11xx_hal_config *hal_config = dev->config;
++	uint8_t bw_reg;
++	bool ldro;
++	int ret;
++
++	ret = lr11xx_validate_config(config);
++	if (ret < 0) {
++		return ret;
++	}
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE, LR11XX_STATE_IDLE)) {
++		return -EBUSY;
++	}
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		k_mutex_unlock(&data->lock);
++		atomic_set(&data->state, LR11XX_REST_STATE);
++		return ret;
++	}
++
++	/* Store configuration */
++	memcpy(&data->config, config, sizeof(*config));
++
++	if (config->frequency < LR11XX_SUBGHZ_THRESHOLD) {
++		/* Run image calibration for frequency band when doing sub-GHz */
++		ret = lr11xx_calibrate_image(dev, config->frequency);
++		if (ret < 0) {
++			goto out;
++		}
++	}
++
++	/* Set RF frequency */
++	ret = lr11xx_set_rf_frequency(dev, config->frequency);
++	if (ret < 0) {
++		goto out;
++	}
++
++	/* Configure PA and TX power based on chip variant and frequency */
++	ret = lr11xx_configure_tx_params(dev, config->tx_power,
++					 config->frequency,
++					 LR11XX_RAMP_64_US);
++	if (ret < 0) {
++		goto out;
++	}
++
++	/* Set modulation parameters */
++	ret = bandwidth_to_reg(config->bandwidth, &bw_reg);
++	__ASSERT_NO_MSG(ret == 0);
++	ldro = should_enable_ldro(config->datarate, config->bandwidth, hal_config);
++	ret = lr11xx_set_modulation_params(dev,
++					   config->datarate,
++					   bw_reg,
++					   config->coding_rate,
++					   ldro);
++	if (ret < 0) {
++		goto out;
++	}
++
++	/* Set sync word */
++	ret = lr11xx_set_sync_word(dev, config);
++	if (ret < 0) {
++		goto out;
++	}
++
++	ret = lr11xx_set_rx_boosted(dev, hal_config->rx_boosted);
++	if (ret < 0) {
++		goto out;
++	}
++
++	data->config_valid = true;
++	LOG_DBG("Config: freq=%u, SF=%d, BW=%d, CR=%d, power=%d",
++		config->frequency, config->datarate, config->bandwidth,
++		config->coding_rate, config->tx_power);
++
++out:
++	lr11xx_set_sleep(dev);
++	k_mutex_unlock(&data->lock);
++	return ret;
++}
++
++static int lr11xx_lora_send_async(const struct device *dev,
++				  uint8_t *data_buf, uint32_t data_len,
++				  struct k_poll_signal *async)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	if (!data->config_valid) {
++		LOG_ERR("Not configured");
++		return -EINVAL;
++	}
++
++	if (data_len > LR11XX_MAX_PAYLOAD_LEN) {
++		LOG_ERR("Payload too long: %u", data_len);
++		return -EINVAL;
++	}
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE, LR11XX_STATE_TX)) {
++		LOG_ERR("Busy");
++		return -EBUSY;
++	}
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		k_mutex_unlock(&data->lock);
++		atomic_set(&data->state, LR11XX_REST_STATE);
++		return ret;
++	}
++
++	data->tx_async_signal = async;
++	k_msgq_purge(&data->tx_msgq);
++
++	/* Set packet parameters */
++	ret = lr11xx_set_packet_params(dev,
++				       data->config.preamble_len,
++				       LR11XX_LORA_HEADER_EXPLICIT,
++				       data_len,
++				       data->config.packet_crc_disable ?
++				       LR11XX_LORA_CRC_OFF : LR11XX_LORA_CRC_ON,
++				       data->config.iq_inverted ?
++				       LR11XX_LORA_IQ_INVERTED : LR11XX_LORA_IQ_STANDARD);
++	if (ret < 0) {
++		goto out_error;
++	}
++
++	/* Write payload to buffer */
++	ret = lr11xx_hal_write_buffer(dev, data_buf, data_len);
++	if (ret < 0) {
++		goto out_error;
++	}
++
++	/* Start transmission with 10 second timeout */
++	ret = lr11xx_set_tx(dev, 10000);
++	if (ret < 0) {
++		goto out_error;
++	}
++
++	k_mutex_unlock(&data->lock);
++	return 0;
++
++out_error:
++	data->tx_async_signal = NULL;
++	lr11xx_set_sleep(dev);
++	k_mutex_unlock(&data->lock);
++	return ret;
++}
++
++static int lr11xx_lora_send(const struct device *dev,
++			    uint8_t *data_buf, uint32_t data_len)
++{
++	struct lr11xx_data *data = dev->data;
++	struct lr11xx_tx_result result;
++	int ret;
++
++	ret = lr11xx_lora_send_async(dev, data_buf, data_len, NULL);
++	if (ret < 0) {
++		return ret;
++	}
++
++	/* Wait for TX completion */
++	ret = k_msgq_get(&data->tx_msgq, &result, K_SECONDS(15));
++	if (ret < 0) {
++		LOG_ERR("TX timeout");
++		/* Chip is still transmitting, abort first */
++		lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++		lr11xx_set_sleep(dev);
++		return -ETIMEDOUT;
++	}
++
++	return result.status;
++}
++
++static int lr11xx_lora_recv(const struct device *dev, uint8_t *data_buf,
++			    uint8_t size, k_timeout_t timeout,
++			    int16_t *rssi, int8_t *snr)
++{
++	struct lr11xx_data *data = dev->data;
++	struct lr11xx_rx_result result;
++	uint32_t timeout_ms;
++	int ret;
++
++	if (!data->config_valid) {
++		LOG_ERR("Not configured");
++		return -EINVAL;
++	}
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE, LR11XX_STATE_RX)) {
++		LOG_ERR("Busy");
++		return -EBUSY;
++	}
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		k_mutex_unlock(&data->lock);
++		atomic_set(&data->state, LR11XX_REST_STATE);
++		return ret;
++	}
++
++	data->rx_cb = NULL;
++	k_msgq_purge(&data->rx_msgq);
++
++	/* Set packet parameters for variable length reception */
++	ret = lr11xx_set_packet_params(dev,
++				       data->config.preamble_len,
++				       LR11XX_LORA_HEADER_EXPLICIT,
++				       LR11XX_MAX_PAYLOAD_LEN,
++				       data->config.packet_crc_disable ?
++				       LR11XX_LORA_CRC_OFF : LR11XX_LORA_CRC_ON,
++				       data->config.iq_inverted ?
++				       LR11XX_LORA_IQ_INVERTED : LR11XX_LORA_IQ_STANDARD);
++	if (ret < 0) {
++		lr11xx_set_sleep(dev);
++		k_mutex_unlock(&data->lock);
++		return ret;
++	}
++
++	/* Start reception (0 = continuous for K_FOREVER) */
++	timeout_ms = K_TIMEOUT_EQ(timeout, K_FOREVER)
++		     ? 0 : k_ticks_to_ms_ceil32(timeout.ticks);
++	ret = lr11xx_set_rx(dev, timeout_ms);
++	if (ret < 0) {
++		lr11xx_set_sleep(dev);
++		k_mutex_unlock(&data->lock);
++		return ret;
++	}
++
++	k_mutex_unlock(&data->lock);
++
++	/* Wait for RX completion */
++	ret = k_msgq_get(&data->rx_msgq, &result, timeout);
++	if (ret < 0) {
++		LOG_DBG("RX timeout");
++		/* Chip is still receiving, abort first */
++		lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++		lr11xx_set_sleep(dev);
++		return -EAGAIN;
++	}
++
++	/* Copy received data from shared buffer */
++	if (result.status > 0) {
++		int copy_len = MIN(result.status, size);
++
++		memcpy(data_buf, data->rx_buf, copy_len);
++		if (rssi != NULL) {
++			*rssi = result.rssi;
++		}
++		if (snr != NULL) {
++			*snr = result.snr;
++		}
++		return copy_len;
++	}
++
++	return result.status;
++}
++
++static int lr11xx_lora_recv_async(const struct device *dev,
++				  lora_recv_cb cb, void *user_data)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	if (cb == NULL) {
++		/* Stop async reception */
++		data->rx_cb = NULL;
++		data->rx_cb_user_data = NULL;
++		if (atomic_cas(&data->state, LR11XX_STATE_RX, LR11XX_STATE_IDLE)) {
++			lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++			lr11xx_set_sleep(dev);
++		}
++		k_mutex_unlock(&data->lock);
++		return 0;
++	}
++
++	if (!data->config_valid) {
++		LOG_ERR("Not configured");
++		k_mutex_unlock(&data->lock);
++		return -EINVAL;
++	}
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE, LR11XX_STATE_RX)) {
++		LOG_ERR("Busy");
++		k_mutex_unlock(&data->lock);
++		return -EBUSY;
++	}
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		k_mutex_unlock(&data->lock);
++		atomic_set(&data->state, LR11XX_REST_STATE);
++		return ret;
++	}
++
++	data->rx_cb = cb;
++	data->rx_cb_user_data = user_data;
++
++	/* Set packet parameters */
++	ret = lr11xx_set_packet_params(dev,
++				       data->config.preamble_len,
++				       LR11XX_LORA_HEADER_EXPLICIT,
++				       LR11XX_MAX_PAYLOAD_LEN,
++				       data->config.packet_crc_disable ?
++				       LR11XX_LORA_CRC_OFF : LR11XX_LORA_CRC_ON,
++				       data->config.iq_inverted ?
++				       LR11XX_LORA_IQ_INVERTED : LR11XX_LORA_IQ_STANDARD);
++	if (ret < 0) {
++		data->rx_cb = NULL;
++		lr11xx_set_sleep(dev);
++		k_mutex_unlock(&data->lock);
++		return ret;
++	}
++
++	/* Start continuous reception */
++	ret = lr11xx_set_rx(dev, 0);
++	if (ret < 0) {
++		data->rx_cb = NULL;
++		lr11xx_set_sleep(dev);
++		k_mutex_unlock(&data->lock);
++		return ret;
++	}
++
++	k_mutex_unlock(&data->lock);
++	return 0;
++}
++
++static void lr11xx_duty_cycle_stop(const struct device *dev)
++{
++	/*
++	 * During duty cycle the BUSY pin stays asserted even in the
++	 * sleep phase. Wake the radio via a raw NSS edge (bypasses
++	 * BUSY check) so the standby command can go through
++	 * immediately.
++	 */
++	if (lr11xx_hal_is_busy(dev)) {
++		lr11xx_hal_wakeup(dev);
++	}
++	lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++	lr11xx_set_sleep(dev);
++}
++
++static int lr11xx_duty_cycle_start(const struct device *dev,
++				   k_timeout_t rx_period,
++				   k_timeout_t sleep_period)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	data->duty_cycle.rx_period = LR11XX_MS_TO_TIMEOUT(
++		k_ticks_to_ms_ceil32(rx_period.ticks));
++	data->duty_cycle.sleep_period = LR11XX_MS_TO_TIMEOUT(
++		k_ticks_to_ms_ceil32(sleep_period.ticks));
++
++	ret = lr11xx_set_packet_params(dev,
++				       data->config.preamble_len,
++				       LR11XX_LORA_HEADER_EXPLICIT,
++				       LR11XX_MAX_PAYLOAD_LEN,
++				       data->config.packet_crc_disable ?
++				       LR11XX_LORA_CRC_OFF : LR11XX_LORA_CRC_ON,
++				       data->config.iq_inverted ?
++				       LR11XX_LORA_IQ_INVERTED :
++				       LR11XX_LORA_IQ_STANDARD);
++	if (ret < 0) {
++		goto out_error;
++	}
++
++	ret = lr11xx_set_rx_duty_cycle(dev, data->duty_cycle.rx_period,
++				       data->duty_cycle.sleep_period);
++	if (ret < 0) {
++		goto out_error;
++	}
++
++	k_mutex_unlock(&data->lock);
++	return 0;
++
++out_error:
++	data->rx_cb = NULL;
++	atomic_set(&data->state, LR11XX_REST_STATE);
++	lr11xx_set_sleep(dev);
++	k_mutex_unlock(&data->lock);
++	return ret;
++}
++
++static int lr11xx_duty_cycle_enter(const struct device *dev,
++				   lora_recv_cb cb, void *user_data)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	if (!data->config_valid) {
++		LOG_ERR("Not configured");
++		return -EINVAL;
++	}
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE,
++			LR11XX_STATE_RX_DUTY_CYCLE)) {
++		LOG_ERR("Busy");
++		return -EBUSY;
++	}
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		k_mutex_unlock(&data->lock);
++		atomic_set(&data->state, LR11XX_REST_STATE);
++		return ret;
++	}
++
++	data->rx_cb = cb;
++	data->rx_cb_user_data = user_data;
++
++	return 0;
++}
++
++static int lr11xx_lora_recv_duty_cycle(const struct device *dev,
++				       k_timeout_t rx_period,
++				       k_timeout_t sleep_period,
++				       uint8_t *data_buf, uint8_t size,
++				       k_timeout_t timeout,
++				       int16_t *rssi, int8_t *snr)
++{
++	struct lr11xx_data *data = dev->data;
++	struct lr11xx_rx_result result;
++	int ret;
++
++	ret = lr11xx_duty_cycle_enter(dev, NULL, NULL);
++	if (ret < 0) {
++		return ret;
++	}
++
++	k_msgq_purge(&data->rx_msgq);
++
++	ret = lr11xx_duty_cycle_start(dev, rx_period, sleep_period);
++	if (ret < 0) {
++		return ret;
++	}
++
++	/* Block until a packet arrives or timeout */
++	ret = k_msgq_get(&data->rx_msgq, &result, timeout);
++	if (ret < 0) {
++		LOG_DBG("RX duty cycle timeout");
++		lr11xx_duty_cycle_stop(dev);
++		return -EAGAIN;
++	}
++
++	lr11xx_duty_cycle_stop(dev);
++
++	if (result.status > 0) {
++		int copy_len = MIN(result.status, size);
++
++		memcpy(data_buf, data->rx_buf, copy_len);
++		if (rssi != NULL) {
++			*rssi = result.rssi;
++		}
++		if (snr != NULL) {
++			*snr = result.snr;
++		}
++		return copy_len;
++	}
++
++	return result.status;
++}
++
++static int lr11xx_lora_recv_duty_cycle_async(const struct device *dev,
++					     k_timeout_t rx_period,
++					     k_timeout_t sleep_period,
++					     lora_recv_cb cb, void *user_data)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	if (cb == NULL) {
++		k_mutex_lock(&data->lock, K_FOREVER);
++		data->rx_cb = NULL;
++		data->rx_cb_user_data = NULL;
++		if (atomic_cas(&data->state, LR11XX_STATE_RX_DUTY_CYCLE,
++			       LR11XX_STATE_IDLE)) {
++			lr11xx_duty_cycle_stop(dev);
++		}
++		k_mutex_unlock(&data->lock);
++		return 0;
++	}
++
++	ret = lr11xx_duty_cycle_enter(dev, cb, user_data);
++	if (ret < 0) {
++		return ret;
++	}
++
++	return lr11xx_duty_cycle_start(dev, rx_period, sleep_period);
++}
++
++static uint32_t lr11xx_lora_airtime(const struct device *dev, uint32_t data_len)
++{
++	struct lr11xx_data *data = dev->data;
++	uint32_t t_preamble_us, t_payload_us, t_sym_us, n_payload, bw_hz;
++	uint8_t sf, cr;
++	int32_t tmp;
++	bool de, crc;
++	int ret;
++
++	if (!data->config_valid) {
++		return 0;
++	}
++
++	/* Calculate symbol time in microseconds */
++	ret = bandwidth_to_hz(data->config.bandwidth, &bw_hz);
++	__ASSERT_NO_MSG(ret == 0);
++	sf = data->config.datarate;
++
++	/* Symbol time = 2^SF / BW (seconds) */
++	/* In microseconds: (2^SF * 1000000) / BW */
++	t_sym_us = ((1UL << sf) * 1000000UL) / bw_hz;
++
++	/* Preamble time (4.25 extra symbols) */
++	t_preamble_us = (data->config.preamble_len + 4) * t_sym_us +
++			(t_sym_us / 4);
++
++	/* Payload symbol count calculation (from LoRa modem designer's guide) */
++	de = should_enable_ldro(sf, data->config.bandwidth, dev->config);
++	crc = !data->config.packet_crc_disable;
++	cr = data->config.coding_rate;
++
++	tmp = 8 * data_len - 4 * sf + 28 + 16 * crc;
++	if (tmp < 0) {
++		tmp = 0;
++	}
++
++	n_payload = 8 + (((tmp + 4 * (sf - 2 * de) - 1) /
++			  (4 * (sf - 2 * de))) * (cr + 4));
++	t_payload_us = n_payload * t_sym_us;
++
++	/* Total airtime in milliseconds */
++	return (t_preamble_us + t_payload_us + 500) / 1000;
++}
++
++static int lr11xx_lora_test_cw(const struct device *dev, uint32_t frequency,
++			       int8_t tx_power, uint16_t duration)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	if (!atomic_cas(&data->state, LR11XX_REST_STATE, LR11XX_STATE_TX)) {
++		return -EBUSY;
++	}
++
++	k_mutex_lock(&data->lock, K_FOREVER);
++
++	ret = lr11xx_ensure_ready(dev);
++	if (ret < 0) {
++		goto out_unlock;
++	}
++
++	/* Set frequency */
++	ret = lr11xx_set_rf_frequency(dev, frequency);
++	if (ret < 0) {
++		goto out_sleep;
++	}
++
++	/* Set PA config and TX power */
++	ret = lr11xx_configure_tx_params(dev, tx_power, frequency, LR11XX_RAMP_64_US);
++	if (ret < 0) {
++		goto out_sleep;
++	}
++
++	/* Start CW transmission */
++	ret = lr11xx_hal_write_cmd(dev, LR11XX_CMD_SET_TX_CONTINUOUS_WAVE, NULL, 0);
++	if (ret < 0) {
++		goto out_sleep;
++	}
++
++	k_mutex_unlock(&data->lock);
++
++	/* Wait for duration */
++	k_sleep(K_SECONDS(duration));
++
++	/* Stop CW */
++	k_mutex_lock(&data->lock, K_FOREVER);
++	lr11xx_set_standby(dev, LR11XX_STANDBY_RC);
++
++out_sleep:
++	lr11xx_set_sleep(dev);
++out_unlock:
++	k_mutex_unlock(&data->lock);
++	atomic_set(&data->state, LR11XX_REST_STATE);
++
++	return ret;
++}
++
++static DEVICE_API(lora, lr11xx_lora_api) = {
++	.config = lr11xx_lora_config,
++	.send = lr11xx_lora_send,
++	.send_async = lr11xx_lora_send_async,
++	.recv = lr11xx_lora_recv,
++	.recv_async = lr11xx_lora_recv_async,
++	.recv_duty_cycle = lr11xx_lora_recv_duty_cycle,
++	.recv_duty_cycle_async = lr11xx_lora_recv_duty_cycle_async,
++	.airtime = lr11xx_lora_airtime,
++	.test_cw = lr11xx_lora_test_cw,
++};
++
++static int lr11xx_init(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++	int ret;
++
++	/* Initialize data structures */
++	k_mutex_init(&data->lock);
++	k_msgq_init(&data->tx_msgq, (char *)&data->tx_result,
++		    sizeof(struct lr11xx_tx_result), 1);
++	k_msgq_init(&data->rx_msgq, (char *)&data->rx_result,
++		    sizeof(struct lr11xx_rx_result), 1);
++	k_work_init(&data->irq_work, lr11xx_irq_work_handler);
++	data->dev = dev;
++	atomic_set(&data->state, LR11XX_STATE_IDLE);
++	data->config_valid = false;
++
++	/* Initialize HAL */
++	ret = lr11xx_hal_init(dev);
++	if (ret < 0) {
++		LOG_ERR("HAL init failed: %d", ret);
++		return ret;
++	}
++
++	/* Setup interrupt callback */
++	ret = lr11xx_hal_set_irq_callback(dev, lr11xx_irq_callback);
++	if (ret < 0) {
++		LOG_ERR("IRQ callback setup failed: %d", ret);
++		return ret;
++	}
++
++	/* Initialize chip */
++	ret = lr11xx_chip_init(dev);
++	if (ret < 0) {
++		LOG_ERR("Chip init failed: %d", ret);
++		return ret;
++	}
++
++	/*
++	 * Place the radio into sleep mode upon boot.
++	 * The required lora_config call before transmission or reception
++	 * will wake the radio. It is automatically placed back into sleep
++	 * mode upon TX or RX completion.
++	 */
++	if (IS_ENABLED(CONFIG_LORA_LR11XX_NATIVE_SLEEP)) {
++		ret = lr11xx_set_sleep(dev);
++		if (ret < 0) {
++			LOG_ERR("Initial sleep failed: %d", ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++#define LR11XX_INIT(inst, _variant)								\
++	static struct lr11xx_data lr11xx_data_##inst;						\
++												\
++	static const struct lr11xx_hal_config lr11xx_config_##inst = {				\
++		.variant = _variant,								\
++		.spi = SPI_DT_SPEC_INST_GET(inst,						\
++					    SPI_WORD_SET(8) | SPI_TRANSFER_MSB),		\
++		.reset = GPIO_DT_SPEC_INST_GET(inst, reset_gpios),				\
++		.busy = GPIO_DT_SPEC_INST_GET(inst, busy_gpios),				\
++		.irq = GPIO_DT_SPEC_INST_GET(inst, irq_gpios),					\
++		.lf_clk = DT_INST_ENUM_IDX(inst, lf_clk),					\
++		.tcxo_voltage = DT_INST_ENUM_IDX(inst, tcxo_voltage),				\
++		.tcxo_startup_delay_ms = DT_INST_PROP(inst, tcxo_power_startup_delay_ms),	\
++		.rfsw.enable = DT_INST_PROP(inst, rfsw_enable),					\
++		.rfsw.standby = DT_INST_PROP(inst, rfsw_standby),				\
++		.rfsw.rx = DT_INST_PROP(inst, rfsw_rx),						\
++		.rfsw.tx = DT_INST_PROP(inst, rfsw_tx),						\
++		.rfsw.tx_hp = DT_INST_PROP(inst, rfsw_tx_hp),					\
++		.rfsw.tx_hf = DT_INST_PROP(inst, rfsw_tx_hf),					\
++		.rfsw.wifi = DT_INST_PROP(inst, rfsw_wifi),					\
++		.rfsw.gnss = DT_INST_PROP(inst, rfsw_gnss),					\
++		.use_dcdc = DT_INST_PROP(inst, use_dcdc),					\
++		.force_ldro = DT_INST_PROP(inst, force_ldro),					\
++		.rx_boosted = DT_INST_PROP(inst, rx_boosted),					\
++	};											\
++												\
++	DEVICE_DT_INST_DEFINE(inst, lr11xx_init, NULL,						\
++			      &lr11xx_data_##inst, &lr11xx_config_##inst,			\
++			      POST_KERNEL, CONFIG_LORA_INIT_PRIORITY,				\
++			      &lr11xx_lora_api);
++
++#define DT_DRV_COMPAT semtech_lr1121
++DT_INST_FOREACH_STATUS_OKAY_VARGS(LR11XX_INIT, LR11XX_LR1121)
++#undef DT_DRV_COMPAT
+diff --git a/drivers/lora/native/lr11xx/lr11xx.h b/drivers/lora/native/lr11xx/lr11xx.h
+new file mode 100644
+index 0000000000000..4ec0d1d1b6a7b
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx.h
+@@ -0,0 +1,75 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_INTERNAL_H_
++#define ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_INTERNAL_H_
++
++#include <zephyr/kernel.h>
++#include <zephyr/drivers/lora.h>
++#include <zephyr/sys/atomic.h>
++
++#include "lr11xx_hal.h"
++#include "lr11xx_regs.h"
++
++enum lr11xx_state {
++	LR11XX_STATE_SLEEP = 0,
++	LR11XX_STATE_IDLE,
++	LR11XX_STATE_TX,
++	LR11XX_STATE_RX,
++	LR11XX_STATE_RX_DUTY_CYCLE,
++};
++
++struct lr11xx_tx_result {
++	int status;
++};
++
++struct lr11xx_rx_result {
++	int16_t rssi;
++	int8_t snr;
++	uint8_t len;
++	int status;
++};
++
++struct lr11xx_data {
++	struct lr11xx_hal_data hal;
++
++	/* Current state (atomic for lock-free state transitions) */
++	atomic_t state;
++	struct k_mutex lock;
++
++	/* Current configuration */
++	struct lora_modem_config config;
++	bool config_valid;
++
++	/* TX completion via message queue */
++	struct k_msgq tx_msgq;
++	struct lr11xx_tx_result tx_result;
++
++	/* RX completion via message queue */
++	struct k_msgq rx_msgq;
++	struct lr11xx_rx_result rx_result;
++
++	/* RX data buffer (shared between IRQ handler and recv) */
++	uint8_t rx_buf[LR11XX_MAX_PAYLOAD_LEN];
++
++	/* Async RX callback */
++	lora_recv_cb rx_cb;
++	void *rx_cb_user_data;
++
++	/* RX duty cycle parameters (in LR11xx timeout ticks) */
++	struct {
++		uint32_t rx_period;
++		uint32_t sleep_period;
++	} duty_cycle;
++
++	/* Async TX signal */
++	struct k_poll_signal *tx_async_signal;
++
++	/* Deferred work for interrupt handling */
++	struct k_work irq_work;
++	const struct device *dev;
++};
++
++#endif /* ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_INTERNAL_H_ */
+diff --git a/drivers/lora/native/lr11xx/lr11xx_hal.c b/drivers/lora/native/lr11xx/lr11xx_hal.c
+new file mode 100644
+index 0000000000000..06c5169b7560d
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx_hal.c
+@@ -0,0 +1,408 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++#include <zephyr/device.h>
++#include <zephyr/drivers/spi.h>
++#include <zephyr/drivers/gpio.h>
++#include <zephyr/sys/byteorder.h>
++
++#include "lr11xx.h"
++
++#include <zephyr/logging/log.h>
++LOG_MODULE_REGISTER(lr11xx_hal, CONFIG_LORA_LOG_LEVEL);
++
++/* Timing constants
++ * Reset pulse = 100 uS from DS
++ */
++#define LR11XX_RESET_PULSE_MS		1
++#define LR11XX_RESET_WAIT_MS		5
++#define LR11XX_BUSY_DEFAULT_TIMEOUT	1000
++
++static inline struct lr11xx_hal_data *get_hal_data(const struct device *dev)
++{
++	struct lr11xx_data *data = dev->data;
++
++	return &data->hal;
++}
++
++int lr11xx_hal_wait_busy(const struct device *dev, uint32_t timeout_ms)
++{
++	if (!WAIT_FOR(!lr11xx_hal_is_busy(dev),
++		      timeout_ms * 1000,
++		      k_msleep(1))) {
++		LOG_WRN("Busy timeout after %u ms", timeout_ms);
++		return -ETIMEDOUT;
++	}
++
++	return 0;
++}
++
++static int spi_transfer(const struct device *dev,
++			const uint8_t *hdr, size_t hdr_len,
++			uint8_t *data, size_t data_len, bool read,
++			uint8_t hdr_read[6])
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	int ret;
++	/* Dummy buffers because some SPI drivers require a buffer
++	 * and won't take NULL for 'use zeroes'
++	 */
++	uint8_t *hdr_buf = (uint8_t [6]) {0};
++	uint8_t dum_buf;
++
++	if (hdr_read != NULL) {
++		hdr_buf = hdr_read;
++	}
++
++	__ASSERT_NO_MSG(hdr_len <= 6);
++
++	if (read) {
++		struct spi_buf tx_bufs[] = {
++			{ .buf = (uint8_t *)hdr, .len = hdr_len },
++		};
++		struct spi_buf rx_bufs[] = {
++			{ .buf = hdr_buf, .len = hdr_len },
++		};
++		struct spi_buf_set tx_set = { .buffers = tx_bufs, .count = 1 };
++		struct spi_buf_set rx_set = { .buffers = rx_bufs, .count = 1 };
++
++		ret = spi_transceive_dt(&config->spi, &tx_set, &rx_set);
++		if (ret != 0) {
++			return ret;
++		}
++
++		ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++		if (ret != 0) {
++			return ret;
++		}
++
++		if (data_len > 0) {
++			struct spi_buf rx_bufs_rx[] = {
++				/* Stat1 buffer always present in the response */
++				{ .buf = &dum_buf, .len = 1 },
++				{ .buf = data, .len = data_len },
++			};
++			rx_set.buffers = rx_bufs_rx;
++			rx_set.count = 2;
++
++			ret = spi_read_dt(&config->spi, &rx_set);
++		}
++	} else {
++		int count = (data_len == 0) ? 1 : 2;
++
++		struct spi_buf tx_bufs[] = {
++			{ .buf = (uint8_t *)hdr, .len = hdr_len },
++			{ .buf = data, .len = data_len },
++		};
++		struct spi_buf rx_bufs[] = {
++			{ .buf = hdr_read, .len = hdr_len },
++		};
++		struct spi_buf_set tx_set = { .buffers = tx_bufs, .count = count };
++		struct spi_buf_set rx_set = { .buffers = rx_bufs, .count = 1 };
++
++		ret = spi_transceive_dt(&config->spi, &tx_set, &rx_set);
++	}
++
++	return ret;
++}
++
++int lr11xx_hal_reset(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	int ret;
++
++	if (!gpio_is_ready_dt(&config->reset)) {
++		LOG_ERR("Reset GPIO not ready");
++		return -ENODEV;
++	}
++
++	/* Pull reset low */
++	ret = gpio_pin_set_dt(&config->reset, 1);
++	if (ret < 0) {
++		LOG_ERR("Failed to assert reset: %d", ret);
++		return ret;
++	}
++
++	k_msleep(LR11XX_RESET_PULSE_MS);
++
++	/* Release reset */
++	ret = gpio_pin_set_dt(&config->reset, 0);
++	if (ret < 0) {
++		LOG_ERR("Failed to release reset: %d", ret);
++		return ret;
++	}
++
++	k_msleep(LR11XX_RESET_WAIT_MS);
++
++	/* Wait for chip to be ready */
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++	if (ret < 0) {
++		return ret;
++	}
++
++	LOG_DBG("Reset complete");
++	return 0;
++}
++
++bool lr11xx_hal_is_busy(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++
++	return gpio_pin_get_dt(&config->busy) != 0;
++}
++
++static void irq_isr(const struct device *gpio, struct gpio_callback *cb,
++		    uint32_t pins)
++{
++	struct lr11xx_hal_data *data = CONTAINER_OF(cb, struct lr11xx_hal_data, irq_cb);
++
++	if (data->irq_callback != NULL) {
++		data->irq_callback(data->dev);
++	}
++}
++
++int lr11xx_hal_set_irq_callback(const struct device *dev,
++				void (*callback)(const struct device *dev))
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	struct lr11xx_hal_data *data = get_hal_data(dev);
++	int ret;
++
++	data->irq_callback = callback;
++
++	if (callback != NULL) {
++		ret = gpio_pin_interrupt_configure_dt(&config->irq,
++						      GPIO_INT_EDGE_TO_ACTIVE);
++	} else {
++		ret = gpio_pin_interrupt_configure_dt(&config->irq,
++						      GPIO_INT_DISABLE);
++	}
++
++	return ret;
++}
++
++void lr11xx_hal_irq_enable(const struct device *dev)
++{
++	/* GPIO interrupts auto re-arm after being serviced, no action needed */
++	ARG_UNUSED(dev);
++}
++
++int lr11xx_hal_init(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	struct lr11xx_hal_data *data = get_hal_data(dev);
++	int ret;
++
++	/* Store device reference for callbacks */
++	data->dev = dev;
++	data->irq_callback = NULL;
++
++	/* Check SPI bus */
++	if (!spi_is_ready_dt(&config->spi)) {
++		LOG_ERR("SPI bus not ready");
++		return -ENODEV;
++	}
++
++	/* Configure reset GPIO */
++	if (!gpio_is_ready_dt(&config->reset)) {
++		LOG_ERR("Reset GPIO not ready");
++		return -ENODEV;
++	}
++	ret = gpio_pin_configure_dt(&config->reset, GPIO_OUTPUT_INACTIVE);
++	if (ret < 0) {
++		LOG_ERR("Failed to configure reset GPIO: %d", ret);
++		return ret;
++	}
++
++	/* Configure busy GPIO */
++	if (!gpio_is_ready_dt(&config->busy)) {
++		LOG_ERR("Busy GPIO not ready");
++		return -ENODEV;
++	}
++	ret = gpio_pin_configure_dt(&config->busy, GPIO_INPUT);
++	if (ret < 0) {
++		LOG_ERR("Failed to configure busy GPIO: %d", ret);
++		return ret;
++	}
++
++	/* Configure IRQ GPIO with interrupt */
++	if (!gpio_is_ready_dt(&config->irq)) {
++		LOG_ERR("IRQ GPIO not ready");
++		return -ENODEV;
++	}
++	ret = gpio_pin_configure_dt(&config->irq, GPIO_INPUT);
++	if (ret < 0) {
++		LOG_ERR("Failed to configure IRQ GPIO: %d", ret);
++		return ret;
++	}
++
++	/* Setup IRQ GPIO interrupt callback */
++	gpio_init_callback(&data->irq_cb, irq_isr, BIT(config->irq.pin));
++	ret = gpio_add_callback(config->irq.port, &data->irq_cb);
++	if (ret < 0) {
++		LOG_ERR("Failed to add IRQ GPIO callback: %d", ret);
++		return ret;
++	}
++
++	LOG_DBG("HAL initialized");
++	return 0;
++}
++
++int lr11xx_hal_wakeup(const struct device *dev)
++{
++	const struct lr11xx_hal_config *config = dev->config;
++	uint8_t buf[6] = { LR11XX_OPCODE(LR11XX_CMD_GET_STATUS), 0x00, 0x00, 0x00, 0x00 };
++	struct spi_buf tx_buf = {
++		.buf = buf,
++		.len = sizeof(buf),
++	};
++	struct spi_buf_set tx_set = {
++		.buffers = &tx_buf,
++		.count = 1,
++	};
++	int ret;
++
++	/*
++	 * Send a write-only GET_STATUS command. The NSS falling edge wakes
++	 * the chip from sleep. Use spi_write_dt() (TX-only) rather than
++	 * spi_transceive_dt() because we are not interested in the status yet.
++	 */
++	ret = spi_write_dt(&config->spi, &tx_set);
++	if (ret < 0) {
++		LOG_ERR("Wakeup SPI failed: %d", ret);
++		return ret;
++	}
++
++	return lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++}
++
++int lr11xx_hal_write_cmd(const struct device *dev, uint16_t opcode, const uint8_t *data, size_t len)
++{
++	uint8_t hdr[2] = { LR11XX_OPCODE(opcode) };
++	int ret;
++
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = spi_transfer(dev, hdr, sizeof(hdr), (uint8_t *)data, len, false, NULL);
++	if (ret < 0) {
++		LOG_ERR("SPI write failed: %d", ret);
++		return ret;
++	}
++
++	if (opcode == LR11XX_CMD_SET_SLEEP) {
++		/*
++		 * The chip needs time to fully enter sleep mode before the
++		 * next NSS falling edge can wake it up reliably.
++		 */
++		k_busy_wait(500);
++		return ret;
++	}
++
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++
++	lr11xx_hal_read_status(dev, hdr, NULL);
++
++	if (LR11XX_STAT1_CMD_GET(hdr[0]) != LR11XX_STAT1_CMD_OK
++	    && LR11XX_STAT1_CMD_GET(hdr[0]) != LR11XX_STAT1_CMD_DAT
++	    && ret == 0) {
++		ret = LR11XX_NOT_API_ERR(LR11XX_STAT1_CMD_GET(hdr[0]));
++	}
++
++	return ret;
++}
++
++int lr11xx_hal_read_cmd(const struct device *dev, uint16_t opcode, uint8_t *data, size_t len)
++{
++	uint8_t hdr[2] = { LR11XX_OPCODE(opcode) };
++	int ret;
++
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = spi_transfer(dev, hdr, sizeof(hdr), data, len, true, NULL);
++	if (ret < 0) {
++		LOG_ERR("SPI transceive failed: %d", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++int lr11xx_hal_read_status(const struct device *dev, uint8_t stats[2], uint32_t *irq_status)
++{
++	uint8_t hdr[6] = { LR11XX_OPCODE(LR11XX_CMD_GET_STATUS), 0x0, 0x0, 0x0, 0x0 };
++	uint8_t status[6];
++	int ret;
++
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = spi_transfer(dev, hdr, sizeof(hdr), NULL, 0, false, status);
++	if (ret < 0) {
++		LOG_ERR("SPI transceive failed: %d", ret);
++		return ret;
++	}
++
++	if (stats != NULL) {
++		stats[0] = status[0];
++		stats[1] = status[1];
++	}
++
++	if (irq_status != NULL) {
++		*irq_status = sys_get_be32(&status[2]);
++	}
++
++	return 0;
++}
++
++int lr11xx_hal_write_buffer(const struct device *dev, const uint8_t *data, size_t len)
++{
++	__ASSERT_NO_MSG(len <= LR11XX_MAX_PAYLOAD_LEN);
++
++	uint8_t hdr[2] = { LR11XX_OPCODE(LR11XX_CMD_WRITE_BUFFER) };
++	int ret;
++
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = spi_transfer(dev, hdr, sizeof(hdr), (uint8_t *)data, len, false, NULL);
++	if (ret < 0) {
++		LOG_ERR("SPI write buffer failed: %d", ret);
++		return ret;
++	}
++
++	return lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++}
++
++int lr11xx_hal_read_buffer(const struct device *dev, uint8_t offset, uint8_t *data, size_t len)
++{
++	__ASSERT_NO_MSG(len <= LR11XX_MAX_PAYLOAD_LEN);
++
++	uint8_t hdr[4] = { LR11XX_OPCODE(LR11XX_CMD_READ_BUFFER), offset, (uint8_t)len };
++	int ret;
++
++	ret = lr11xx_hal_wait_busy(dev, LR11XX_BUSY_DEFAULT_TIMEOUT);
++	if (ret < 0) {
++		return ret;
++	}
++
++	ret = spi_transfer(dev, hdr, sizeof(hdr), data, len, true, NULL);
++	if (ret < 0) {
++		LOG_ERR("SPI read buffer failed: %d", ret);
++		return ret;
++	}
++
++	return 0;
++}
+diff --git a/drivers/lora/native/lr11xx/lr11xx_hal.h b/drivers/lora/native/lr11xx/lr11xx_hal.h
+new file mode 100644
+index 0000000000000..070a3be0a2bd7
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx_hal.h
+@@ -0,0 +1,100 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_HAL_H_
++#define ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_HAL_H_
++
++#include <zephyr/device.h>
++#include <zephyr/drivers/spi.h>
++#include <zephyr/drivers/gpio.h>
++
++/* Matches GetVersion 'Use Case' */
++enum lr11xx_variants {
++	LR11XX_INVALID = 0,
++	LR11XX_LR1110 = 0x1,
++	LR11XX_LR1120 = 0x2,
++	LR11XX_LR1121 = 0x3,
++	LR11XX_VARIANT_BOOTLOADER = 0xdf,
++};
++
++/* Matches DTS enum */
++enum lr11xx_tcxo_voltages {
++	LR11XX_TCXO_1600 = 0,
++	LR11XX_TCXO_1700 = 1,
++	LR11XX_TCXO_1800 = 2,
++	LR11XX_TCXO_2200 = 3,
++	LR11XX_TCXO_2400 = 4,
++	LR11XX_TCXO_2700 = 5,
++	LR11XX_TCXO_3000 = 6,
++	LR11XX_TCXO_3300 = 7,
++	LR11XX_NO_TCXO = 8,
++};
++
++enum lr11xx_lf_clock {
++	LR11XX_LF_CLOCK_RC = 0,
++	LR11XX_LF_CLOCK_CRYSTAL = 1,
++	LR11XX_LF_CLOCK_SIGNAL = 2,
++	LR11XX_LF_CLOCK_MAX = 3,
++};
++
++struct lr11xx_hal_rfsw_config {
++	uint8_t enable;
++	uint8_t standby;
++	uint8_t rx;
++	uint8_t tx;
++	uint8_t tx_hp;
++	uint8_t tx_hf;
++	uint8_t gnss;
++	uint8_t wifi;
++};
++
++struct lr11xx_hal_config {
++	enum lr11xx_variants variant;
++	struct spi_dt_spec spi;
++	struct gpio_dt_spec reset;
++	struct gpio_dt_spec busy;
++	struct gpio_dt_spec irq;
++	enum lr11xx_lf_clock lf_clk;
++	enum lr11xx_tcxo_voltages tcxo_voltage;
++	uint16_t tcxo_startup_delay_ms;
++	struct lr11xx_hal_rfsw_config rfsw;
++	bool use_dcdc;
++	bool force_ldro;
++	bool rx_boosted;
++};
++
++struct lr11xx_hal_data {
++	struct gpio_callback irq_cb;
++	void (*irq_callback)(const struct device *dev);
++	const struct device *dev;
++};
++
++int lr11xx_hal_init(const struct device *dev);
++
++int lr11xx_hal_reset(const struct device *dev);
++
++int lr11xx_hal_wait_busy(const struct device *dev, uint32_t timeout_ms);
++
++bool lr11xx_hal_is_busy(const struct device *dev);
++
++int lr11xx_hal_write_cmd(const struct device *dev, uint16_t opcode,
++			 const uint8_t *data, size_t len);
++
++int lr11xx_hal_read_cmd(const struct device *dev, uint16_t opcode, uint8_t *data, size_t len);
++
++int lr11xx_hal_read_status(const struct device *dev, uint8_t stats[2], uint32_t *irq_status);
++
++int lr11xx_hal_write_buffer(const struct device *dev, const uint8_t *data, size_t len);
++
++int lr11xx_hal_read_buffer(const struct device *dev, uint8_t offset, uint8_t *data, size_t len);
++
++int lr11xx_hal_set_irq_callback(const struct device *dev,
++				 void (*callback)(const struct device *dev));
++
++void lr11xx_hal_irq_enable(const struct device *dev);
++
++int lr11xx_hal_wakeup(const struct device *dev);
++
++#endif /* ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_HAL_H_ */
+diff --git a/drivers/lora/native/lr11xx/lr11xx_regs.h b/drivers/lora/native/lr11xx/lr11xx_regs.h
+new file mode 100644
+index 0000000000000..85dfc2d4d7d33
+--- /dev/null
++++ b/drivers/lora/native/lr11xx/lr11xx_regs.h
+@@ -0,0 +1,289 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_REGS_H_
++#define ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_REGS_H_
++
++#include <stdint.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/sys/minmax.h>
++
++/* SPI Command Opcodes
++ * On Lora gen3+, they are dual byte.
++ */
++
++/* Produce Opcode sequence for use in SPI array */
++#define LR11XX_OPCODE(_op)			((_op) >> 8), ((_op) & 0xff)
++
++/* Register and Memory Access Commands */
++#define LR11XX_CMD_WRITE_REGMEM			0x0105
++#define LR11XX_CMD_READ_REGMEM			0x0106
++#define LR11XX_CMD_WRITE_BUFFER			0x0109
++#define LR11XX_CMD_READ_BUFFER			0x010a
++#define LR11XX_CMD_CLEAR_BUFFER			0x010b
++#define LR11XX_CMD_RMW_REGMEM			0x010c
++
++/* System and Status Commands */
++#define LR11XX_CMD_GET_STATUS			0x0100
++#define LR11XX_CMD_GET_VERSION			0x0101
++#define LR11XX_CMD_GET_ERRORS			0x010d
++#define LR11XX_CMD_CLEAR_ERRORS			0x010e
++#define LR11XX_CMD_CALIBRATE			0x010f
++#define LR11XX_CMD_SET_REGULATOR_MODE		0x0110
++#define LR11XX_CMD_CALIBRATE_IMAGE		0x0111
++#define LR11XX_CMD_SET_DIO_AS_RF_SWITCH		0x0112
++#define LR11XX_CMD_SET_DIO_IRQ_PARAMS		0x0113
++#define LR11XX_CMD_CLEAR_IRQ			0x0114
++#define LR11XX_CMD_CONFIG_LF_CLOCK		0x0116
++#define LR11XX_CMD_SET_TCXO_MODE		0x0117
++#define LR11XX_CMD_REBOOT			0x0118
++#define LR11XX_CMD_GET_VBAT			0x0119
++#define LR11XX_CMD_GET_TEMP			0x011a
++#define LR11XX_CMD_SET_SLEEP			0x011b
++#define LR11XX_CMD_SET_STANDBY			0x011c
++#define LR11XX_CMD_SET_FS			0x011d
++#define LR11XX_CMD_GET_RANDOM_NUMBER		0x0120
++#define LR11XX_CMD_ERASE_INFO_PAGE		0x0121
++#define LR11XX_CMD_WRITE_INFO_PAGE		0x0122
++#define LR11XX_CMD_READ_INFO_PAGE		0x0123
++#define LR11XX_CMD_GET_CHIP_EUI			0x0125
++#define LR11XX_CMD_ENABLE_SPI_CRC		0x0128
++#define LR11XX_CMD_DRIVE_DIO_SLEEP_MODE		0x012a
++
++/* Radio Commands */
++#define LR11XX_CMD_RESET_STATS			0x0200
++#define LR11XX_CMD_GET_STATS			0x0201
++#define LR11XX_CMD_GET_PACKET_TYPE		0x0202
++#define LR11XX_CMD_GET_RX_BUFFER_STATUS		0x0203
++#define LR11XX_CMD_GET_PACKET_STATUS		0x0204
++#define LR11XX_CMD_GET_RSSI_INST		0x0205
++#define LR11XX_CMD_SET_GFSK_SYNCWORD		0x0206
++#define LR11XX_CMD_SET_LORA_PUBLIC_NETWORK	0x0208
++#define LR11XX_CMD_SET_RX			0x0209
++#define LR11XX_CMD_SET_TX			0x020a
++#define LR11XX_CMD_SET_RF_FREQUENCY		0x020b
++#define LR11XX_CMD_AUTO_TX_RX			0x020c
++#define LR11XX_CMD_SET_CAD_PARAMS		0x020d
++#define LR11XX_CMD_SET_PACKET_TYPE		0x020e
++#define LR11XX_CMD_SET_MODULATION_PARAMS	0x020f
++#define LR11XX_CMD_SET_PACKET_PARAMS		0x0210
++#define LR11XX_CMD_SET_TX_PARAMS		0x0211
++#define LR11XX_CMD_SET_PACKET_ADDR		0x0212
++#define LR11XX_CMD_SET_RX_TX_FALLBACK_MODE	0x0213
++#define LR11XX_CMD_SET_RX_DUTY_CYCLE		0x0214
++#define LR11XX_CMD_SET_PA_CONFIG		0x0215
++#define LR11XX_CMD_STOP_TIMEOUT_ON_PREAMBLE	0x0217
++#define LR11XX_CMD_SET_CAD			0x0218
++#define LR11XX_CMD_SET_TX_CONTINUOUS_WAVE	0x0219
++#define LR11XX_CMD_SET_TX_INFINITE_PREAMBLE	0x021a
++#define LR11XX_CMD_SET_LORA_SYNCH_TIMEOUT	0x021b
++#define LR11XX_CMD_SET_GFSK_CRC_PARAMS		0x0224
++#define LR11XX_CMD_SET_GFSK_WHIT_PARAMS		0x0225
++#define LR11XX_CMD_SET_RX_BOOSTED		0x0227
++#define LR11XX_CMD_SET_RSSI_CALIBRATION		0x0229
++#define LR11XX_CMD_SET_LORA_SYNCWORD		0x022b
++#define LR11XX_CMD_LRFHSS_BUILD_FRAME		0x022c
++#define LR11XX_CMD_SET_LRFHSS_SYNCWORD		0x022d
++#define LR11XX_CMD_GET_LORA_RX_HEADER_INFOS	0x0230
++#define LR11XX_CMD_RADIO_APPLY_PATCH		0x0234
++
++/* IRQ Flags (32-bit mask) */
++#define LR11XX_IRQ_TX_DONE			BIT(2)
++#define LR11XX_IRQ_RX_DONE			BIT(3)
++#define LR11XX_IRQ_PREAMBLE_DETECTED		BIT(4)
++#define LR11XX_IRQ_SYNC_WORD_VALID		BIT(5)
++#define LR11XX_IRQ_HEADER_ERR			BIT(6)
++#define LR11XX_IRQ_CRC_ERR			BIT(7)
++#define LR11XX_IRQ_CAD_DONE			BIT(8)
++#define LR11XX_IRQ_CAD_ACTIVITY_DETECTED	BIT(9)
++#define LR11XX_IRQ_RX_TX_TIMEOUT		BIT(10)
++#define LR11XX_IRQ_LRFHSS_HOP			BIT(11)
++#define LR11XX_IRQ_LOW_BATTERY			BIT(21)
++#define LR11XX_IRQ_CMD_ERR			BIT(22)
++#define LR11XX_IRQ_ERR				BIT(23)
++#define LR11XX_IRQ_FSK_LEN_ERR			BIT(24)
++#define LR11XX_IRQ_FSK_ADDR_ERR			BIT(25)
++#define LR11XX_IRQ_LORA_RX_TIMESTAMP		BIT(27)
++
++#define LR11XX_IRQ_ALL				0xbe00ffc
++
++/* Packet Types (SetPacketType, GetPacketType) */
++#define LR11XX_PACKET_TYPE_NONE			0x00
++#define LR11XX_PACKET_TYPE_GFSK			0x01
++#define LR11XX_PACKET_TYPE_LORA			0x02
++#define LR11XX_PACKET_TYPE_SIGFOX		0x03
++#define LR11XX_PACKET_TYPE_LRFHSS		0x04
++
++/* Standby Modes (SetStandby) */
++#define LR11XX_STANDBY_RC			0x00
++#define LR11XX_STANDBY_XOSC			0x01
++
++/* Regulator Modes (SetRegMode) */
++#define LR11XX_REGULATOR_LDO			0x00
++#define LR11XX_REGULATOR_DCDC			0x01
++
++/* Sleep Configuration */
++#define LR11XX_SLEEP_COLD_START			0x00
++#define LR11XX_SLEEP_WARM_START			0x01
++#define LR11XX_SLEEP_RTC_WAKE			0x02
++
++/* Calibration Mask (Calibrate) */
++#define LR11XX_CALIBRATE_LF_RC			BIT(0)
++#define LR11XX_CALIBRATE_HF_RC			BIT(1)
++#define LR11XX_CALIBRATE_PLL			BIT(2)
++#define LR11XX_CALIBRATE_ADC			BIT(3)
++#define LR11XX_CALIBRATE_IMAGE			BIT(4)
++#define LR11XX_CALIBRATE_PLL_TX			BIT(5)
++#define LR11XX_CALIBRATE_ALL			\
++	(LR11XX_CALIBRATE_LF_RC | LR11XX_CALIBRATE_HF_RC | LR11XX_CALIBRATE_PLL \
++	 | LR11XX_CALIBRATE_ADC | LR11XX_CALIBRATE_IMAGE | LR11XX_CALIBRATE_PLL_TX)
++
++/* LoRa sub-GHZ Bandwidth values (SetModulationParams) */
++#define LR11XX_LORA_BW_10_4			0x08
++#define LR11XX_LORA_BW_15_6			0x01
++#define LR11XX_LORA_BW_20_8			0x09
++#define LR11XX_LORA_BW_31_25			0x02
++#define LR11XX_LORA_BW_41_7			0x0a
++#define LR11XX_LORA_BW_62_5			0x03
++#define LR11XX_LORA_BW_125			0x04
++#define LR11XX_LORA_BW_250			0x05
++#define LR11XX_LORA_BW_500			0x06
++
++/* LoRa 2.4G Bandwidth values (SetModulationParams) */
++#define LR11XX_LORA_BW_200			0x0d
++#define LR11XX_LORA_BW_400			0x0e
++#define LR11XX_LORA_BW_800			0x0f
++
++/* LoRa Coding Rate values (SetModulationParams) */
++#define LR11XX_LORA_CR_4_5			0x01
++#define LR11XX_LORA_CR_4_6			0x02
++#define LR11XX_LORA_CR_4_7			0x03
++#define LR11XX_LORA_CR_4_8			0x04
++/* Long Interleaver */
++#define LR11XX_LORA_CR_4_5_2			0x05
++#define LR11XX_LORA_CR_4_6_2			0x06
++#define LR11XX_LORA_CR_4_8_2			0x07
++
++/* LoRa Header Type (SetPacketParams) */
++#define LR11XX_LORA_HEADER_EXPLICIT		0x00
++#define LR11XX_LORA_HEADER_IMPLICIT		0x01
++
++/* LoRa CRC Mode (SetPacketParams) */
++#define LR11XX_LORA_CRC_OFF			0x00
++#define LR11XX_LORA_CRC_ON			0x01
++
++/* LoRa IQ Mode (SetPacketParams) */
++#define LR11XX_LORA_IQ_STANDARD			0x00
++#define LR11XX_LORA_IQ_INVERTED			0x01
++
++/* TX Power Ramp Time (SetTxParams) */
++#define LR11XX_RAMP_16_US			0x00
++#define LR11XX_RAMP_32_US			0x01
++#define LR11XX_RAMP_48_US			0x02
++#define LR11XX_RAMP_64_US			0x03
++#define LR11XX_RAMP_80_US			0x04
++#define LR11XX_RAMP_96_US			0x05
++#define LR11XX_RAMP_112_US			0x06
++#define LR11XX_RAMP_128_US			0x07
++#define LR11XX_RAMP_144_US			0x08
++#define LR11XX_RAMP_160_US			0x09
++#define LR11XX_RAMP_176_US			0x0a
++#define LR11XX_RAMP_192_US			0x0b
++#define LR11XX_RAMP_208_US			0x0c
++#define LR11XX_RAMP_240_US			0x0d
++#define LR11XX_RAMP_272_US			0x0e
++#define LR11XX_RAMP_304_US			0x0f
++
++/* PA Configuration per chip variant (LR1121 UM v2.2) */
++
++#define LR1121_MAX_POWER_LF			22
++#define LR1121_MIN_POWER_LF			(-17)
++#define LR1121_MAX_POWER_HF			13
++#define LR1121_MIN_POWER_HF			(-18)
++/* 14 dBm with LP PA, 22 dBM with HP PA */
++#define LR1121_PA_DUTY_CYCLE_LF			0x04
++/* 13 dBm with HF PA */
++#define LR1121_PA_DUTY_CYCLE_HF			0x00
++/* Threshold to switch between LP and HP Low-Frequency PA */
++#define LR1121_LF_PA_THRESHOLD			14
++
++/* Sync Word Values */
++#define LR11XX_LORA_SYNC_WORD_PUBLIC		0x34
++#define LR11XX_LORA_SYNC_WORD_PRIVATE		0x12
++
++/* Status Stat1 (MISO byte 0 on all commands) */
++#define LR11XX_STAT1_HAS_IRQ			BIT(0)
++#define LR11XX_STAT1_CMD_MSK			GENMASK(3, 1)
++#define LR11XX_STAT1_CMD_OFF			1U
++#define LR11XX_STAT1_CMD_FAIL			0x0
++#define LR11XX_STAT1_CMD_PERR			0x1
++#define LR11XX_STAT1_CMD_OK			0x2
++#define LR11XX_STAT1_CMD_DAT			0x3
++
++#define LR11XX_STAT1_CMD_GET(_v)		\
++	(((_v) & LR11XX_STAT1_CMD_MSK) >> LR11XX_STAT1_CMD_OFF)
++
++/* Status Stat2 (MISO byte 1 on all commands) */
++#define LR11XX_STAT2_IS_FLASH			BIT(0)
++#define LR11XX_STAT2_MODE_MSK			GENMASK(3, 1)
++#define LR11XX_STAT2_MODE_OFF			1U
++#define LR11XX_STAT2_MODE_SLEEP			0x0
++#define LR11XX_STAT2_MODE_STANDBY_RC		0x1
++#define LR11XX_STAT2_MODE_STANDBY_XOSC		0x2
++#define LR11XX_STAT2_MODE_FS			0x3
++#define LR11XX_STAT2_MODE_RX			0x4
++#define LR11XX_STAT2_MODE_TX			0x5
++#define LR11XX_STAT2_RESET_MSK			GENMASK(7, 4)
++#define LR11XX_STAT2_RESET_OFF			4U
++#define LR11XX_STAT2_RESET_NONE			0x0
++#define LR11XX_STAT2_RESET_ANALOG		0x1
++#define LR11XX_STAT2_RESET_EXTERNAL		0x2
++#define LR11XX_STAT2_RESET_SYSTEM		0x3
++#define LR11XX_STAT2_RESET_WATCHDOG		0x4
++#define LR11XX_STAT2_RESET_WAKEUP		0x5
++#define LR11XX_STAT2_RESET_RTC			0x6
++
++#define LR11XX_STAT2_MODE_GET(_v)		\
++	(((_v) & LR11XX_STAT2_MODE_MSK) >> LR11XX_STAT2_MODE_OFF)
++
++#define LR11XX_STAT2_RESET_GET(_v)		\
++	(((_v) & LR11XX_STAT2_RESET_MSK) >> LR11XX_STAT2_RESET_OFF)
++
++#define LR11XX_PA_LP				0x0
++#define LR11XX_PA_HP				0x1
++#define LR11XX_PA_HF				0x2
++
++/* LF clock frequency = 32.768KHz */
++#define LR11XX_LF_FREQ				32768UL
++/* HF clock frequency = 32 MHz */
++#define LR11XX_XTAL_FREQ			MHZ(32UL)
++
++/* RX until a reception occurs, then back to standby */
++#define LR11XX_RX_TIMEOUT_SINGLE		0x000000
++/* RX until command is received to change the mode */
++#define LR11XX_RX_TIMEOUT_CONTINUOUS		0xffffff
++/* No time out */
++#define LR11XX_TX_TIMEOUT_NONE			0x000000
++
++/* Convert milliseconds to timeout ticks, the maximum value is 512s (24-bit value)
++ * Clamped to 0xfffffe to avoid the possibility of accidentally selecting a special timeout.
++ */
++#define LR11XX_MS_TO_TIMEOUT(_ms)	\
++	min(z_tmcvt_32((_ms), Z_HZ_ms, LR11XX_LF_FREQ, true, true, false), 0xfffffe)
++
++/* Maximum payload size */
++#define LR11XX_MAX_PAYLOAD_LEN			255
++
++/* Buffer size */
++#define LR11XX_BUFFER_SIZE			256
++
++/* 1 GHz */
++#define LR11XX_SUBGHZ_THRESHOLD			MHZ(1000UL)
++
++#define LR11XX_IRQ_SIZE				(sizeof(uint32_t))
++
++#define LR11XX_NOT_API_ERR(_err)		(-(int)(0x40000000 | (_err)))
++
++#endif /* ZEPHYR_DRIVERS_LORA_LR11XX_LR11XX_REGS_H_ */
+diff --git a/dts/bindings/lora/semtech,lr1121.yaml b/dts/bindings/lora/semtech,lr1121.yaml
+new file mode 100644
+index 0000000000000..dc7e9d8f4741e
+--- /dev/null
++++ b/dts/bindings/lora/semtech,lr1121.yaml
+@@ -0,0 +1,23 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++title: Semtech LR1121 LoRa Modem
++
++description: |
++  Semtech LR1121 LoRa Modem. It supports 150-960MHz sub-GHz ISM bands, 1.9-2.1GHz Satellite bands,
++  and the 2.4GHz ISM band.
++  Unlike LR1110 or LR1120, it is not capable of receiving GNSS or WiFi signals.
++
++compatible: "semtech,lr1121"
++
++include: semtech,lr11xx-base.yaml
++
++properties:
++  reset-gpios:
++    required: true
++  busy-gpios:
++    required: true
++  irq-gpios:
++    required: true
++  lf-clk:
++    required: true
+diff --git a/dts/bindings/lora/semtech,lr11xx-base.yaml b/dts/bindings/lora/semtech,lr11xx-base.yaml
+new file mode 100644
+index 0000000000000..831f4f4b7d654
+--- /dev/null
++++ b/dts/bindings/lora/semtech,lr11xx-base.yaml
+@@ -0,0 +1,121 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++include: spi-device.yaml
++
++properties:
++  reset-gpios:
++    type: phandle-array
++    description: |
++      Pin connected to the modem's typically active-low RESET signal.
++
++  busy-gpios:
++    type: phandle-array
++    description: |
++      Pin connected to the modem's typically active-high BUSY signal.
++
++  irq-gpios:
++    type: phandle-array
++    description: |
++      Pin connected to the modem's typically active-high IRQ Pin. It is DIO9 for this driver.
++
++  lf-clk:
++    type: string
++    enum:
++      - "RC"
++      - "XTAL"
++      - "DIO11"
++    description: |
++      Low frequency clock source for the radio.
++      - RC: 32.768KHz RC Oscillator.
++      - XTAL: 32.768KHz Crystal Oscillator.
++      - DIO11: 32.768KHz Signal on DIO11.
++
++  tcxo-voltage:
++    type: int
++    default: 0
++    enum:
++      - 1600
++      - 1700
++      - 1800
++      - 2200
++      - 2400
++      - 2700
++      - 3000
++      - 3300
++      - 0
++    description: |
++      TCXO voltage in mV, except 0 where TCXO is disabled.
++      The default is no TCXO is used.
++
++  tcxo-power-startup-delay-ms:
++    type: int
++    default: 5
++    description: |
++      Startup delay to let the TCXO stabilize after TCXO power on. 5 ms is usually sufficient.
++
++  rfsw-enable:
++    type: int
++    default: 0
++    description: |
++      RF switch DIO enable bitmask. Pins set here are used to set RF path, unset pins are kept Hi-Z.
++      - A[0]: DIO5 (RFSW0)
++      - A[1]: DIO6 (RFSW1)
++      - A[2]: DIO7 (RFSW2)
++      - A[3]: DIO8 (RFSW3)
++      - A[4]: DIO10 (RFSW4)
++
++      The default has no pins controlling amplifiers.
++
++  rfsw-standby:
++    type: int
++    default: 0
++    description: |
++      RF switch state in standby mode. See rfsw-enable for mask bit meaning.
++      Defines which RFSW GPIOs are set high (bit set) or low (bit unset) in the mode.
++
++  rfsw-rx:
++    type: int
++    default: 0
++    description: RF switch state in RX mode. See rfsw-standby.
++
++  rfsw-tx:
++    type: int
++    default: 0
++    description: RF switch state in sub-GHz, low-power TX mode. See rfsw-standby.
++
++  rfsw-tx-hp:
++    type: int
++    default: 0
++    description: RF switch state in sub-GHz, high-power TX mode. See rfsw-standby.
++
++  rfsw-tx-hf:
++    type: int
++    default: 0
++    description: RF switch state in high-frequency TX mode. See rfsw-standby.
++
++  rfsw-gnss:
++    type: int
++    default: 0
++    description: RF switch state in GNSS RX mode. See rfsw-standby.
++
++  rfsw-wifi:
++    type: int
++    default: 0
++    description: RF switch state in WIFI RX mode. See rfsw-standby.
++
++  use-dcdc:
++    type: boolean
++    description: Use DCDC regulator instead of LDO (RegMode = 1).
++
++  force-ldro:
++    type: boolean
++    description: |
++      Force usage of Low Data Rate Optimization even in cases where the symbol time is shorter than
++      16.38ms. Useful for designs using no TCXO or with bad heat dissipation.
++
++  rx-boosted:
++    type: boolean
++    description: |
++      Enable RX boosted mode, which increases the power consumption of
++      RX mode by ~2mA in exchange for ~2dB sensitivity improvement.
+
+From cecb5384361a4274c56e0ceb21267a8a539c78f1 Mon Sep 17 00:00:00 2001
+From: Camille BAUD <mail@massdriver.space>
+Date: Sun, 31 May 2026 08:55:30 +0200
+Subject: [PATCH 2/4] tests: lora: Add test for lr1121
+
+Add a build test for lr1121
+
+Signed-off-by: Camille BAUD <mail@massdriver.space>
+---
+ tests/drivers/build_all/lora/lr1121.overlay | 53 +++++++++++++++++++++
+ tests/drivers/build_all/lora/testcase.yaml  |  9 ++++
+ 2 files changed, 62 insertions(+)
+ create mode 100644 tests/drivers/build_all/lora/lr1121.overlay
+
+diff --git a/tests/drivers/build_all/lora/lr1121.overlay b/tests/drivers/build_all/lora/lr1121.overlay
+new file mode 100644
+index 0000000000000..5fa033885c762
+--- /dev/null
++++ b/tests/drivers/build_all/lora/lr1121.overlay
+@@ -0,0 +1,53 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/ {
++	test {
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		test_gpio: gpio@deadbeef {
++			compatible = "vnd,gpio";
++			gpio-controller;
++			reg = <0xdeadbeef 0x1000>;
++			#gpio-cells = <0x2>;
++			status = "okay";
++		};
++
++		test_spi: spi@33334444 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++			compatible = "vnd,spi";
++			reg = <0x33334444 0x1000>;
++			status = "okay";
++
++			cs-gpios = <&test_gpio 0 0>,
++				   <&test_gpio 0 0>,
++				   <&test_gpio 0 0>;
++
++			test_semtech_lr1121: lr1121@0 {
++				compatible = "semtech,lr1121";
++				status = "okay";
++				reg = <0>;
++				spi-max-frequency = <1000000>;
++				reset-gpios = <&test_gpio 0 GPIO_ACTIVE_LOW>;
++				busy-gpios = <&test_gpio 3 GPIO_ACTIVE_HIGH>;
++				irq-gpios = <&test_gpio 1 (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH)>;
++				lf-clk = "RC";
++				rfsw-enable = <0x07>;
++				rfsw-standby = <0x00>;
++				rfsw-rx = <0x02>;
++				rfsw-tx = <0x03>;
++				rfsw-tx-hp = <0x01>;
++				rfsw-tx-hf = <0x00>;
++				rfsw-gnss = <0x04>;
++				rfsw-wifi = <0x00>;
++				tcxo-voltage = <1800>;
++				use-dcdc;
++				rx-boosted;
++			};
++		};
++	};
++};
+diff --git a/tests/drivers/build_all/lora/testcase.yaml b/tests/drivers/build_all/lora/testcase.yaml
+index eb1e545a00ebc..6b999f776d14d 100644
+--- a/tests/drivers/build_all/lora/testcase.yaml
++++ b/tests/drivers/build_all/lora/testcase.yaml
+@@ -28,6 +28,15 @@ tests:
+     platform_allow:
+       - native_sim
+       - native_sim/native/64
++  sample.driver.lora.build.lr1121.native:
++    build_only: true
++    extra_args: DTC_OVERLAY_FILE="lr1121.overlay"
++    extra_configs:
++      - CONFIG_SPI=y
++      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
++    platform_allow:
++      - native_sim
++      - native_sim/native/64
+   sample.driver.lora.build.sx1272:
+     build_only: true
+     extra_args: DTC_OVERLAY_FILE="sx1272.overlay"
+
+From 62e584d105389d37735721b55a2fa7753f16bcb9 Mon Sep 17 00:00:00 2001
+From: Camille BAUD <mail@massdriver.space>
+Date: Wed, 27 May 2026 11:42:27 +0200
+Subject: [PATCH 3/4] boards: ebyte: Add E80-900MBL-01
+
+Add E80-900M2213S EVK with stm32f103c8t6
+
+Signed-off-by: Camille BAUD <mail@massdriver.space>
+---
+ boards/ebyte/e80_900mbl_01/Kconfig.defconfig  |  14 ++
+ .../ebyte/e80_900mbl_01/Kconfig.e80_900mbl_01 |   5 +
+ boards/ebyte/e80_900mbl_01/board.cmake        |   6 +
+ boards/ebyte/e80_900mbl_01/board.yml          |   6 +
+ .../e80_900mbl_01/doc/img/e80_900mbl_01.webp  | Bin 0 -> 15778 bytes
+ boards/ebyte/e80_900mbl_01/doc/index.rst      | 105 ++++++++++++++
+ boards/ebyte/e80_900mbl_01/e80_900mbl_01.dts  | 132 ++++++++++++++++++
+ boards/ebyte/e80_900mbl_01/e80_900mbl_01.yaml |  15 ++
+ .../e80_900mbl_01/e80_900mbl_01_defconfig     |  10 ++
+ .../ebyte/e80_900mbl_01/support/openocd.cfg   |  18 +++
+ 10 files changed, 311 insertions(+)
+ create mode 100644 boards/ebyte/e80_900mbl_01/Kconfig.defconfig
+ create mode 100644 boards/ebyte/e80_900mbl_01/Kconfig.e80_900mbl_01
+ create mode 100644 boards/ebyte/e80_900mbl_01/board.cmake
+ create mode 100644 boards/ebyte/e80_900mbl_01/board.yml
+ create mode 100644 boards/ebyte/e80_900mbl_01/doc/img/e80_900mbl_01.webp
+ create mode 100644 boards/ebyte/e80_900mbl_01/doc/index.rst
+ create mode 100644 boards/ebyte/e80_900mbl_01/e80_900mbl_01.dts
+ create mode 100644 boards/ebyte/e80_900mbl_01/e80_900mbl_01.yaml
+ create mode 100644 boards/ebyte/e80_900mbl_01/e80_900mbl_01_defconfig
+ create mode 100644 boards/ebyte/e80_900mbl_01/support/openocd.cfg
+
+diff --git a/boards/ebyte/e80_900mbl_01/Kconfig.defconfig b/boards/ebyte/e80_900mbl_01/Kconfig.defconfig
+new file mode 100644
+index 0000000000000..5efafe7127c2b
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/Kconfig.defconfig
+@@ -0,0 +1,14 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++if BOARD_E80_900MBL_01
++
++if LORA
++
++choice LORA_MODULE_BACKEND
++	default LORA_MODULE_BACKEND_NATIVE
++endchoice
++
++endif # LORA
++
++endif # BOARD_E80_900MBL_01
+diff --git a/boards/ebyte/e80_900mbl_01/Kconfig.e80_900mbl_01 b/boards/ebyte/e80_900mbl_01/Kconfig.e80_900mbl_01
+new file mode 100644
+index 0000000000000..b9c07cdb6b0f0
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/Kconfig.e80_900mbl_01
+@@ -0,0 +1,5 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++config BOARD_E80_900MBL_01
++	select SOC_STM32F103X8
+diff --git a/boards/ebyte/e80_900mbl_01/board.cmake b/boards/ebyte/e80_900mbl_01/board.cmake
+new file mode 100644
+index 0000000000000..a11b013afccde
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/board.cmake
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: Apache-2.0
++
++board_runner_args(jlink "--device=STM32F103C8" "--speed=4000")
++
++include(${ZEPHYR_BASE}/boards/common/openocd-stm32.board.cmake)
++include(${ZEPHYR_BASE}/boards/common/jlink.board.cmake)
+diff --git a/boards/ebyte/e80_900mbl_01/board.yml b/boards/ebyte/e80_900mbl_01/board.yml
+new file mode 100644
+index 0000000000000..c1b3e2d84dbec
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/board.yml
+@@ -0,0 +1,6 @@
++board:
++  name: e80_900mbl_01
++  full_name: Ebyte E80 Module Development Board (HF)
++  vendor: ebyte
++  socs:
++    - name: stm32f103xb
+diff --git a/boards/ebyte/e80_900mbl_01/doc/img/e80_900mbl_01.webp b/boards/ebyte/e80_900mbl_01/doc/img/e80_900mbl_01.webp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a07a9166b018d75c7154ce826346e09705ead84c
+GIT binary patch
+literal 15778
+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
+ST=b?^S|I+vU&8(~`F{Y({<Am$
+
+literal 0
+HcmV?d00001
+
+diff --git a/boards/ebyte/e80_900mbl_01/doc/index.rst b/boards/ebyte/e80_900mbl_01/doc/index.rst
+new file mode 100644
+index 0000000000000..6dcf3450431fd
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/doc/index.rst
+@@ -0,0 +1,105 @@
++.. zephyr:board:: e80_900mbl_01
++
++Overview
++********
++
++E80-xxxMBL-01 series evaluation kit is designed to help users quickly evaluate Ebyte's
++new generation LoRa dual-band wireless module.
++The board is equipped with a STMicroelectronics general-purpose MCU STM32F103C8T6,
++and most of the pins are led out to the pin headers on both sides.
++E80-900MBL-01 features a Ebyte E80-900M2213S module with a Semtech LR1121 modem and is configured
++for High Frequency LoRa bands (868MHz, 915MHz, etc) and the 2.4GHz LoRa band.
++
++Hardware
++********
++E80-900MBL-01 provides the following hardware components:
++
++- STM32 microcontroller in LQFP48 package
++
++- Three LEDs:
++
++   - User LED 1 (LED1), User LED 2 (LED2), power LED (PWR)
++
++- Three Buttons:
++
++   - Reset Button (RST), User Button 1 (K1), User Button 2 (K2)
++
++- CH340 USB to UART adapter.
++
++- E80-900M2213S Module, featuring semtech LR1121, configured for 850-930 MHz and 2.4GHz LoRa.
++
++More information about E80-900MBL-01 can be found here:
++
++- `E80-900MBL-01 Page`_
++- `E80-900MBL-01 Schematic`_
++- `E80-900M2213S Page`_
++- `STM32F103 reference manual`_
++- `STM32F103 data sheet`_
++
++Supported Features
++==================
++
++.. zephyr:board-supported-hw::
++
++System Clock
++------------
++
++The on-board 8MHz crystal is used to produce a 72MHz system clock with PLL.
++
++Programming and Debugging
++*************************
++
++.. zephyr:board-supported-runners::
++
++Applications for the ``e80_900mbl_01`` board configuration can be built and
++flashed in the usual way (see :ref:`build_an_application` and
++:ref:`application_run` for more details).
++
++Flashing
++========
++
++The ``e80_900mbl_01`` board uses the SWD debug port that is broken out to an header for flashing.
++
++Flashing an application to E80-900MBL-01
++----------------------------------------
++
++Here is an example for the :zephyr:code-sample:`blinky` application.
++
++.. zephyr-app-commands::
++   :zephyr-app: samples/basic/blinky
++   :board: e80_900mbl_01
++   :goals: build flash
++
++You will see the LED blinking every second.
++
++Debugging
++=========
++
++You can debug an application in the usual way.  Here is an example for the
++:zephyr:code-sample:`blinky` application.
++
++.. zephyr-app-commands::
++   :zephyr-app: samples/basic/blinky
++   :board: e80_900mbl_01
++   :maybe-skip-config:
++   :goals: debug
++
++References
++**********
++
++.. target-notes::
++
++.. _E80-900MBL-01 Page:
++   https://www.cdebyte.com/products/E80-900MBL-01/
++
++.. _E80-900MBL-01 Schematic:
++   https://www.cdebyte.com/pdf-down.aspx?id=3480
++
++.. _E80-900M2213S Page:
++   https://www.cdebyte.com/products/E80-900M2213S/
++
++.. _STM32F103 reference manual:
++   https://www.st.com/resource/en/reference_manual/cd00171190.pdf
++
++.. _STM32F103 data sheet:
++   https://www.st.com/resource/en/datasheet/stm32f103rc.pdf
+diff --git a/boards/ebyte/e80_900mbl_01/e80_900mbl_01.dts b/boards/ebyte/e80_900mbl_01/e80_900mbl_01.dts
+new file mode 100644
+index 0000000000000..0349acaa1ceb5
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/e80_900mbl_01.dts
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/dts-v1/;
++#include <st/f1/stm32f103X8.dtsi>
++#include <st/f1/stm32f103r(8-b)tx-pinctrl.dtsi>
++#include <dt-bindings/input/input-event-codes.h>
++
++/ {
++	model = "Ebyte E80 Module Development Board (HF)";
++	compatible = "stm32f103";
++
++	chosen {
++		zephyr,console = &usart1;
++		zephyr,shell-uart = &usart1;
++		zephyr,sram = &sram0;
++		zephyr,flash = &flash0;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		blue_led_0: led_0 {
++			gpios = <&gpiob 13 GPIO_ACTIVE_LOW>;
++			label = "LED 1";
++		};
++
++		blue_led_1: led_1 {
++			gpios = <&gpiob 12 GPIO_ACTIVE_LOW>;
++			label = "LED 2";
++		};
++	};
++
++	buttons {
++		compatible = "gpio-keys";
++
++		button_k1: sw0 {
++			gpios = <&gpiob 15 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
++			label = "Button K1";
++			zephyr,code = <INPUT_KEY_0>;
++		};
++
++		button_k2: sw1 {
++			gpios = <&gpiob 14 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
++			label = "Button K2";
++			zephyr,code = <INPUT_KEY_1>;
++		};
++	};
++
++	aliases {
++		led0 = &blue_led_0;
++		led1 = &blue_led_1;
++		sw0 = &button_k1;
++		sw1 = &button_k2;
++		watchdog0 = &iwdg;
++		lora0 = &lora0;
++	};
++};
++
++&clk_lsi {
++	status = "okay";
++};
++
++&clk_hse {
++	clock-frequency = <DT_FREQ_M(8)>;
++	status = "okay";
++};
++
++&pll {
++	mul = <9>;
++	clocks = <&clk_hse>;
++	status = "okay";
++};
++
++&rcc {
++	clocks = <&pll>;
++	clock-frequency = <DT_FREQ_M(72)>;
++	ahb-prescaler = <1>;
++	apb1-prescaler = <2>;
++	apb2-prescaler = <1>;
++	/* usbpre not set: USB clock = 72 / 1.5: 48MHz */
++};
++
++&usart1 {
++	pinctrl-0 = <&usart1_tx_pa9 &usart1_rx_pa10>;
++	pinctrl-names = "default";
++	current-speed = <115200>;
++	status = "okay";
++};
++
++&spi1 {
++	pinctrl-0 = <&spi1_sck_master_pa5 &spi1_miso_master_pa6 &spi1_mosi_master_pa7>;
++	pinctrl-names = "default";
++	status = "okay";
++
++	cs-gpios = <&gpioa 4 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
++
++	lora0: lora@0 {
++		compatible = "semtech,lr1121";
++		status = "okay";
++		reg = <0>;
++		spi-max-frequency = <1000000>;
++		reset-gpios = <&gpiob 0 GPIO_ACTIVE_LOW>;
++		busy-gpios = <&gpioa 3 GPIO_ACTIVE_HIGH>;
++		irq-gpios = <&gpiob 1 (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH)>;
++		lf-clk = "XTAL";
++		rfsw-enable = <0x07>;
++		rfsw-standby = <0x00>;
++		rfsw-rx = <0x02>;
++		rfsw-tx = <0x03>;
++		rfsw-tx-hp = <0x01>;
++		rfsw-tx-hf = <0x00>;
++		rfsw-gnss = <0x04>;
++		rfsw-wifi = <0x00>;
++		tcxo-voltage = <1800>;
++		use-dcdc;
++		rx-boosted;
++	};
++};
++
++&iwdg {
++	status = "okay";
++};
++
++&rtc {
++	clocks = <&rcc STM32_CLOCK(APB1, 28)>,
++		 <&rcc STM32_SRC_LSI RTC_SEL(2)>;
++	status = "okay";
++};
+diff --git a/boards/ebyte/e80_900mbl_01/e80_900mbl_01.yaml b/boards/ebyte/e80_900mbl_01/e80_900mbl_01.yaml
+new file mode 100644
+index 0000000000000..994995605db90
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/e80_900mbl_01.yaml
+@@ -0,0 +1,15 @@
++identifier: e80_900mbl_01
++name: Ebyte E80 Module Development Board (HF)
++type: mcu
++arch: arm
++toolchain:
++  - zephyr
++  - gnuarmemb
++ram: 20
++flash: 64
++supported:
++  - gpio
++  - spi
++  - watchdog
++  - lora
++vendor: ebyte
+diff --git a/boards/ebyte/e80_900mbl_01/e80_900mbl_01_defconfig b/boards/ebyte/e80_900mbl_01/e80_900mbl_01_defconfig
+new file mode 100644
+index 0000000000000..306dc31e9b85e
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/e80_900mbl_01_defconfig
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: Apache-2.0
++
++# Enable UART driver
++CONFIG_SERIAL=y
++# Enable console
++CONFIG_CONSOLE=y
++CONFIG_UART_CONSOLE=y
++
++# Enable GPIO
++CONFIG_GPIO=y
+diff --git a/boards/ebyte/e80_900mbl_01/support/openocd.cfg b/boards/ebyte/e80_900mbl_01/support/openocd.cfg
+new file mode 100644
+index 0000000000000..431b7dd711b96
+--- /dev/null
++++ b/boards/ebyte/e80_900mbl_01/support/openocd.cfg
+@@ -0,0 +1,18 @@
++# Tested with WCH LinkE in CMSIS-DAP mode
++source [find interface/cmsis-dap.cfg]
++
++# Work-area size (RAM size) = 20kB
++set WORKAREASIZE 0x5000
++
++source [find target/stm32f1x.cfg]
++
++$_TARGETNAME configure -event gdb-attach {
++        echo "Debugger attaching: halting execution"
++        reset halt
++        gdb_breakpoint_override hard
++}
++
++$_TARGETNAME configure -event gdb-detach {
++        echo "Debugger detaching: resuming execution"
++        resume
++}
+
+From 431692c978aea6c32eca1c3a9926ee3fe6ce37ce Mon Sep 17 00:00:00 2001
+From: Camille BAUD <mail@massdriver.space>
+Date: Fri, 12 Jun 2026 00:02:51 +0200
+Subject: [PATCH 4/4] boards: ebyte: Add EoRa-HUB-900TB board
+
+Add EoRa-HUB-900TB ESP32S3-based LR1121 LoRa development kit
+
+Signed-off-by: Camille BAUD <mail@massdriver.space>
+---
+ boards/ebyte/eora_hub_900tb/Kconfig           |   8 +
+ boards/ebyte/eora_hub_900tb/Kconfig.defconfig |  14 ++
+ .../eora_hub_900tb/Kconfig.eora_hub_900tb     |   7 +
+ boards/ebyte/eora_hub_900tb/Kconfig.sysbuild  |  10 +
+ boards/ebyte/eora_hub_900tb/board.cmake       |   9 +
+ boards/ebyte/eora_hub_900tb/board.yml         |   6 +
+ .../doc/img/eora_hub_900tb.webp               | Bin 0 -> 14272 bytes
+ boards/ebyte/eora_hub_900tb/doc/index.rst     |  82 +++++++
+ .../eora_hub_900tb-pinctrl.dtsi               |  48 ++++
+ .../eora_hub_900tb/eora_hub_900tb_appcpu.dts  |  36 +++
+ .../eora_hub_900tb/eora_hub_900tb_appcpu.yaml |  27 +++
+ .../eora_hub_900tb_appcpu_defconfig           |   3 +
+ .../eora_hub_900tb/eora_hub_900tb_procpu.dts  | 222 ++++++++++++++++++
+ .../eora_hub_900tb/eora_hub_900tb_procpu.yaml |  21 ++
+ .../eora_hub_900tb_procpu_defconfig           |   7 +
+ .../ebyte/eora_hub_900tb/support/openocd.cfg  |   7 +
+ 16 files changed, 507 insertions(+)
+ create mode 100644 boards/ebyte/eora_hub_900tb/Kconfig
+ create mode 100644 boards/ebyte/eora_hub_900tb/Kconfig.defconfig
+ create mode 100644 boards/ebyte/eora_hub_900tb/Kconfig.eora_hub_900tb
+ create mode 100644 boards/ebyte/eora_hub_900tb/Kconfig.sysbuild
+ create mode 100644 boards/ebyte/eora_hub_900tb/board.cmake
+ create mode 100644 boards/ebyte/eora_hub_900tb/board.yml
+ create mode 100644 boards/ebyte/eora_hub_900tb/doc/img/eora_hub_900tb.webp
+ create mode 100644 boards/ebyte/eora_hub_900tb/doc/index.rst
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb-pinctrl.dtsi
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.dts
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.yaml
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu_defconfig
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.dts
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.yaml
+ create mode 100644 boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu_defconfig
+ create mode 100644 boards/ebyte/eora_hub_900tb/support/openocd.cfg
+
+diff --git a/boards/ebyte/eora_hub_900tb/Kconfig b/boards/ebyte/eora_hub_900tb/Kconfig
+new file mode 100644
+index 0000000000000..7bf89a11be136
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/Kconfig
+@@ -0,0 +1,8 @@
++# Copyright (c) 2024 Espressif Systems (Shanghai) Co., Ltd.
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config HEAP_MEM_POOL_ADD_SIZE_BOARD
++	int
++	default 4096 if BOARD_EORA_HUB_900TB_ESP32S3_PROCPU
++	default 256 if BOARD_EORA_HUB_900TB_ESP32S3_APPCPU
+diff --git a/boards/ebyte/eora_hub_900tb/Kconfig.defconfig b/boards/ebyte/eora_hub_900tb/Kconfig.defconfig
+new file mode 100644
+index 0000000000000..aa9767dc62cc7
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/Kconfig.defconfig
+@@ -0,0 +1,14 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++if BOARD_EORA_HUB_900TB
++
++if LORA
++
++choice LORA_MODULE_BACKEND
++	default LORA_MODULE_BACKEND_NATIVE
++endchoice
++
++endif # LORA
++
++endif # BOARD_EORA_HUB_900TB
+diff --git a/boards/ebyte/eora_hub_900tb/Kconfig.eora_hub_900tb b/boards/ebyte/eora_hub_900tb/Kconfig.eora_hub_900tb
+new file mode 100644
+index 0000000000000..2b4f61bb8c699
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/Kconfig.eora_hub_900tb
+@@ -0,0 +1,7 @@
++# Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++# SPDX-License-Identifier: Apache-2.0
++
++config BOARD_EORA_HUB_900TB
++	select SOC_ESP32S3
++	select SOC_ESP32S3_PROCPU if BOARD_EORA_HUB_900TB_ESP32S3_PROCPU
++	select SOC_ESP32S3_APPCPU if BOARD_EORA_HUB_900TB_ESP32S3_APPCPU
+diff --git a/boards/ebyte/eora_hub_900tb/Kconfig.sysbuild b/boards/ebyte/eora_hub_900tb/Kconfig.sysbuild
+new file mode 100644
+index 0000000000000..3a2d17ac5cfd0
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/Kconfig.sysbuild
+@@ -0,0 +1,10 @@
++# Copyright (c) 2023 Espressif Systems (Shanghai) Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++
++choice BOOTLOADER
++	default BOOTLOADER_MCUBOOT
++endchoice
++
++choice BOOT_SIGNATURE_TYPE
++	default BOOT_SIGNATURE_TYPE_NONE
++endchoice
+diff --git a/boards/ebyte/eora_hub_900tb/board.cmake b/boards/ebyte/eora_hub_900tb/board.cmake
+new file mode 100644
+index 0000000000000..2f04d1fe8861e
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/board.cmake
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: Apache-2.0
++
++if(NOT "${OPENOCD}" MATCHES "^${ESPRESSIF_TOOLCHAIN_PATH}/.*")
++  set(OPENOCD OPENOCD-NOTFOUND)
++endif()
++find_program(OPENOCD openocd PATHS ${ESPRESSIF_TOOLCHAIN_PATH}/openocd-esp32/bin NO_DEFAULT_PATH)
++
++include(${ZEPHYR_BASE}/boards/common/esp32.board.cmake)
++include(${ZEPHYR_BASE}/boards/common/openocd.board.cmake)
+diff --git a/boards/ebyte/eora_hub_900tb/board.yml b/boards/ebyte/eora_hub_900tb/board.yml
+new file mode 100644
+index 0000000000000..79b3b3a7f0725
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/board.yml
+@@ -0,0 +1,6 @@
++board:
++  name: eora_hub_900tb
++  full_name: Ebyte EoRa-HUB-900TB Module Test Kit
++  vendor: ebyte
++  socs:
++    - name: esp32s3
+diff --git a/boards/ebyte/eora_hub_900tb/doc/img/eora_hub_900tb.webp b/boards/ebyte/eora_hub_900tb/doc/img/eora_hub_900tb.webp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbf4a2e6265cf4dc6cb4589041b1a5c76bb7decd
+GIT binary patch
+literal 14272
+zcmaL7Q;;r9@aEaJZQIt{K5gT)ZQHhO+qQMuwr$()o^NI&HvY30TUU8gSx-ep<}V{F
+zl_bT)+Bt!M)I^09R28_0s{ga+zJPLoX`n#rfce)=%Vo)mNQf!YspHdeq0epioeSXf
+zd_|vk9DO1#)m{B{$M~Z-KHoDQE1#x+P?tcz`xJlkA*JeGx)TU_f2(eszUv}>W4{UC
+zf3FE5upY0f6n8UyA%EQ75G6my-`#%n$}tarXZm*D_kJ+VZ`OZF=P=ju`aGU|>N55E
+zJ^g=q_nBS@^$95$Zw0=72Oc|~SATw=^MH0|e@C7-pQ_0%s-|}yEMD>x63NW*>__T2
+zy~fKn0>vZ}@*M_oy0>pB@+_gTNyGw1;Vd8Bx-)&s$&4egAC-50e6d}t|L+~KIKu<l
+zdaO`(TBv)w&gs)jS|G^(!wc4!$Eq-+OfsJxo1Y)T0NPHJw8=p@trHIWW%7Q8&J%6C
+zjG{^o%udg(dV0Fs|Imd>N{zCvihLVx$g3#+w<)5);?4b4Tf`oTa*saB9NkgUrI0N(
+zjyf3}fpegPkoh)_5#?qyQJ|mU8aP|%&PXk*=V<X-(9;tB^hU;pf6US11*=nbd5JZ*
+z+VhP96@-~ttv4uk^xq~hZ6711TqVw?P2jNr0zpFik}WrXXEjLQ&!Wit)Bh`otwjCH
+z6~O14a}7Ja^2;$o^f)`ohm8pQm<gc4h+EUS>`-)!fZ0Q3R!!f1`P)_v_t1Yqe+4Hn
+zj?iYxv~|D`d&84Y<NA|Nz7BWV$p!e|;)F;{ZSp>Ft*h`D(?X)Hi&}Xc-<URxEq<Dn
+z<F$}~Q9{YoX%;`>mwyv7?^XUp`N=4(G=0_MgR1!_WF>=FnA}u%TRG=q`y?X5Hh7rq
+zBWD0&L)rZdPH<@DIerMl?6rxkXFe4q#!kU5%cD+iY&R;WL}C8o#w4(C)CX1zBY63E
+z@?8Ir2y#T8qTZh)QJSj}kSBpub37|h^c<TP1ZPpTA`uF2vMM`%TqnMf&yrI&^1gBb
+zZfh?O>fLg3<8J0ut2`JM(;6kLq5=a~4LMp}mQ&J$0_pje!05yuX2&eXesH;iLTS02
+zwlzgY#WJwYgG==)MLGyeg?_`mLq+iT?3ZzivK^r+d2?WD1VOqkV07r|z~L$vi2n$F
+z=6;i2Y#Xaxiz;4Rrq8LMV;AW2EnY7+;RJJP^JNLlIWs@jrvY8K6`Yi&OB2PDr9gcq
+zbzBLA<{6H;nd4364ggvO54L5$8eZV<Ok9BFVj@>bsCDj`r85_oD4;`5OpI<fuTz>d
+z^Ba2Se54;Re~dPS=IEeBth2cULmMrt!56T`a7Lmr5b?b`kQ1dNT#2Qq91Y_3588&(
+z1lI7820+7BDF{hjdsNx4Jg0exCulZ4Zy+4!e?Q8(k$G+wjL>lqkceNnHdbtEhi@s;
+zdQt;5yGzt4S^6B`0*|;v)g?<D_P>5vacnXro^NJX8)P2c#P0XFIWxwT@}()0r?Kx^
+zfiE_Li67pC^_^YZi~8Xwni6_cALc*(-DV$N3DvSHG%riUM4~^>RP!Nzc;gqeH5XoU
+zF!y-Twdd<^(Wk_Hc~wESI3IPg6`~M?Ul6LouqnA2_>zgz|Fr)_kMiSRLblEE(?1%A
+z`xomQQC@skbEzW*L|}O4baA0?@uicYKUvxQw+C7RT=Bq}fM~cq)hPD>#N<a~9cQdc
+zCL9l{LM7})>gl-eLc-M_gK=VHZvS_Q<NM-|)*_>Q8%JXV88*fCuIZl|-+@5tQ)svl
+zfwRYyX8X*)qATx0kUy8E6gzrdt+I3Ut3iNkksg0R19Qe)$~)1byFIHeFOsS}^K9)+
+zQx&WUT%uG(d-NZuS`WUmaixKQ>BUWilyi;P)OfjFh5S8|G;zBSh_S*23NY5DlbDCx
+z|H7$abWQ{D?q;#KMzmBt_C36u&_UCj(#8rwd$x5KkNLm+cMgE97WF6Qy6$Ugy42SW
+z&__$#v8wRp>fK5!KsW&umAI$XuFessp_DOlYTrSN^B!{+R{K7I$(M|<XSIJvW#Dq`
+zw*k&ff>Z9?<`Og-QX;E9HqC;;j><`l(lVrs=De|%Pwtk&IXgd_@J?Wi=>o@x<A#}I
+zRoz&n4H5Q8s;o-U#U^7b7Lea@awOKgBOktv%;Rp=u)c0KZqA5x$u71L<n2RHLpBuM
+zB=5h5IFZh<>^#Qm2eruOIt#--5=aFPL)qPh5d0;KWgZ<Ii-bJ{fqu^hbA7R^ZYLve
+zMgN#y?7WW<G-{RSr+;&1??-h-w~(y>)w5=|v7=R?B@HOKplXrZNh;68RFDrb?krbH
+ziNt`${-^qu(h`yp;v|I!oV~@Ql3}j#r5}g<0EnFg{$%t__!srGE!3K6+Mjf28I<3W
+zcq|^c@|-+rj~bRM^)#z$eQ)GHT^?OKviwWv=_Ldb8*J-LjX6*=n@TnEJMedgm6Hva
+zy`-0jlM<bV4(mrTs<s@@OP=4T?&o`<{i1fvFgX8*H#m_0`<a*-JL~%zY+$*25c^0v
+zo|R>nc)*!B+;v*M#wljX&Jzt+&#9pPC&IkVThYXV2!D`GoWKUmx~5+CX{es=bag`h
+zZ=9WS$qurBE6Z97Rs4TJ_x~LH|If$VdZ3?Qf+#^Oe;^<rhL)gkc%sne(lwR3jOqH@
+z<P)P~mEiQ+!j3l!zi3n|+vG1SpxxfAP5c;BAb7KI6~uj8&pQh(Fdi(Qv6*=@^^R#G
+z?;X^E$<4oP_#)Q~3IpJmLde|&F)AcAvDPdq2~-9ANpF*o?fqIFz;KLK*9pRW(kM;F
+zTqn&dXdK4H@$YtF)0==LFv8{Nky4Frpw>LD7#XPM_VX;4&a`oWZIDhnL8j9^E`&&?
+z!Ki)5^l?{f_T;)Ck#M&m$wn2)GT=3ioLE6^_*1q<ZU?@si$NkdXmT$t;-4dL%%fo|
+z_{)>ep6-k9l!`~B!W&y48*7Uju65KY^f%IK3-X*N>>lOZRip*c!ZXiA{-enZR5<R4
+zvghjMvy(I6@A<fSK4`LJyEGC2?-X%8`ZqHGptXsns`vV1=5UyteJ?MH22@qwNy!b(
+zOuE5#0Nn!v!4#jYz@3QXL_q;fbKeZq#r(DDai;V2)`$nm*7vSMRA&PbR6NVBR1!-P
+zq^UA;({8E)Wo5VbQ653_&OrsC4PtP-B-IAb&AKZ!nz_5S4syD+pzldO?CW^QHs)PN
+z2;jiDZ<*<9<af&CA$EC;OM>2<!N-_t+v+5N_{g0|;a%ezm9ijnW5mUw-yg#@e3qiE
+zrv(Ms12Qh0ZQ;e>ox?(vBWNk7QZc()O+vxZ^NzC8azjNW%H2IdaJaxzjHty6q?3a_
+zwCXEwo(CJ_G96=Fe^?J_T!3?g@u#cPTwE#@UhQXUbSk?c-?)wGU!&+8>-ZZ!uB2VG
+z+NtLo<b5`{MdRNct;5=~hyof}eTynEP_h@2lva-1CZx}yt;QAO<s}@1YoRSdu3In{
+zqnXqmJFLk8uyBMCo+=lizl6@PlW_|jfij6c%&uu``3=z@{~g(+QH7-IYDuPp<6zC7
+zlCoq=1-YRpwc>#0F#ihDn2QTJR+gbSuCm#&>}IULVE1kV%Q`omfBKyAD$RP!xlxW)
+zC2dp=7oG{kl9$ag4n61OQ%10^5%=3lZlY^u>QAJ2m5%*F7#ME-xKvRn7k~ZdP>SR?
+zRJ``o`XJm-jif|mglB;p1J#PYUUR^221CrZId#-#vGHi=C;nS857G`p^Lm)725-H3
+zTX7y}*w!g2NfvCYhW)%Aw2JBg)MH@;*0j*Qpk>{;RHyBwo&DGNuIKxs5nK6D=&__S
+z-;<ZTv)$$guiN5wXi@+Pcy9hwIK<>W0zcjd@80%HySl}xlWw|&(nUH^v#M~&ejvJL
+zH?T+!(r+BzB2M!3RlVS=XO95`@-9*cG<$TtPWBn9G|cbx4O?8RTmHGNi-P-{2yqIT
+z|8yoUO*yy24(?GP>)GgK=Vf+n+k4l9SnBB5LqnF|eyxqkBN#7ovXyNFxOC@xm*~0=
+z!M~W|*a(CQZIOpUu;I;%A{fKa`{HF+EDhmTn;rbQiA&}+m#v%Iz-9<Q6;9Pkm0xbW
+zsZi#a^q`u3lrHfj)9M=HSQ>l>SVw2kwrTS$oUNv(BUv)rIN9rPjNqsl6-55NBqI8F
+zhZOzM%rl)qVsLhw@ELE==L3>HL0d6Uyc4!Q8pBU);B@I~cU<s!?g85i$}Eg;@dA?U
+zPM|lSCZv|1c;!9&mIB?F<8%Y0{`OA&OkqRM5yv|x1iriwH$E<8bO+^WK*lJc`r!ic
+zV1s~FiKb+e!N6zCWDIjDAyKae#4N)Ll(V8H$$gPdF8GV^kWcsDdJ_`BXfuz{9EEPo
+z%brMafKQFPe}~@o=}JRLYDFxf4colJz5;P@_$ar|Mz%8FNPVqFstb4+234jlOif<%
+zJ*PJweSxBlLQ*59$YPhim@q<fU4n#w*#*RZCOU7iYZXcqIlAMdAcdOX4qMsHBlHMf
+z;84#DT@|q>HUoGrbp(p0F0srIn=zhx_(|9Gs~i=tqJSUZ)wj=NF>6a%wD*q5U0DP8
+z1<C`kW~2R{<yaOWB*_+@Kt;&2iC|HMpTs7G(mOf&#wWVM!h6)wgNf(so`KEgA>?qj
+zvVo9JRQxYWPSO!Uc->SEbGzy_NOoPK#GH=-Ppaob2>RzC6x{kFOCQ)K`4k>{$Ey}a
+zf9$^6{|wAC_?d~BIcT4|YMxwT3((k3EqV@#8B6nxB4Fw%&{pbRH#gG+WJMg^+Ud(X
+z*o%qR!8<JR?zOo+(?b$!_BPaOk>L^l5Lge}6)Lc48k@E3A7?!@$tsicJ}{`hBWiIY
+zx~Xw;eih}akA`VB2FJ!Rk$PI)##R@U`Fkf8<s1K_KBxCc40HkD(u4`mz@rE~aB7>=
+zS*=54#R3HMCU_ZL-hXFVNcPOf;&%eQya&;1EBRHhOwhs!#1TY*o&Q0x!0Sl~Y8=6^
+zgnALLfQIy+vm5<W9(O;0FC4e8q3}eI6yZK`T;A+sEQ7X7f0gOxnx6|m`nffLcY&w3
+zS<!S~c{zc5nyklvoHT|Ac`$m>LkuPgYjkCJtk|jiH`S{NYWBP^<$db$j{VgheBp%n
+zSuOzf>J%q0G$7sDW*v5aWwgY0C(`Y20~kZD@ku=V7x|H>M3{MKB+!1G72Y~XyJ~-f
+z7$n!1ZK&yV_l9gDsxOdUol;$ZaJ`L1L80ZwBDokJgdWi5ezI#D$=2E2F*yH}pa6Az
+zxtkfN_)d^kgdmeSDHnaLoY*&{LIhX`(7E8r)(i#;A@3@_KxSqQmca)nHp%Qe$SxR1
+zll9FcoEuGnn`@~9X5Rw;1cTLGU`%0XkJ~uP?!VlSaZ8;k)s2NfLa7+!k;x6`*qtt>
+z$dq8c?u7(>x0L=7T9r|BXSC^fbUKnBO3{eM(FpY-$~%U{Cu;<>hOk=$$xafyl;o>>
+zPe^$3XX6fdp;VSmV*yOvS>UALq8;R{YNVm#zRaN(wqALxaPwWyKVFr3IWtcug-$&J
+z+&Bux2#hbP@kzT@=LE!vIuU}jxsQHip?Q5wQ#E&@>U-l3P*i_Y!WKSz=C8=UK-l#H
+zP%WFSNnL_X!?!Ri<4`V<8G1YPoL74vG_zZ#`e(J2PxyUMV0$RH5oKA{Q;dmHO|1RB
+zrd*#BpjuL*6k2HP3D^p738f{jWDK&II<vW>{xvrZ+c5>_pQQ9hc{mCWP3Ikfm05CN
+z2MY;f45UiI7+7TH>V_U0AG6vW(YOhzvqtw1s3j|=eci^5w#^Jrm!Bfn)=OmzYpY#N
+z0gzp5fNfdnX>;ayhWJ8%tT?Z%+Cp`o2_hzw2?0(^S0J=&h<bGHBIMo%<EwHsLE!4g
+zA!V8?Zh~0r#v?uTkk1BJ?xwHqpO4JD)<-(5=c1vC1EIT+l~}HZTnogj)uQ%3J@_Z{
+zs1SP~6SRHg(vBJ@v~A?6g^oBHg>r-@BILJKuo9UzGGY^SkqR=%n&%U7IJW_Q+ls3U
+z=j{KG?VFtl(0oM2p5`KmXPx$Jxp+$UNUe6p(#7|wiBl1foeUXGE0oomz;14k_}qT6
+zC2bkGc8KKS#qf8`yeB)iDLgn`f+%#%#gULhv_N@N)6(cnno;iZexR^mFVV>Kj$HX0
+z1Oj+9DsHsV=XIZOnG>DVM-n|kIGcz2fAd5f5){f(W}|_)VzRrWaYp+55bNU-rNmS;
+zZ0MifZS6I6$H#l^)|)$gibLDm3%{{~AiQ;ut{U`d$#hA|T6lVzzIULUnLZQLeaw(c
+zA}P^y)SpQ4))cAq0`tIxns@%KJ@2aI)@<+*6!{UP+TM%t@8hvo*~}#WHbA~d(nWv;
+zatQ2gxFlpDtN5M}unpYC&p=~2LXzaK*(VT5;VCu5DQyDs^CdoX58S+iPPDYkgyZX5
+zka|J~l}y*ngc+^pt`AKtYSJRJ%en@prMO7|VaW_zyVU(lX>Q)-6sOyRed?^F5IQLe
+zF7wU2WcW%=!B6b<pdyMo2BAS%^-K)@_~wD~;<o|-V#T59HeNArUOE=&qMAcNu9@6X
+z`Yq^>t^}x?a?hhnlshRK%v7ES-j->hG<We01%XU|fx~8poE&KwADYcUq1@9JtbH5L
+zK3?3Kp<-%r*uXP9tGg5N-qz2j!}4m11dzi4C$A0gtR<l}0i`C@zl;Pnc~Kvr=;Qo=
+zXoD77395k#eq5IuYHCGgCt1`sV?|NS($Q!9YNT?O2C4rXhE6K~{Oqpw(Dbdi0c8Az
+zfkUvG*craHdLvuH@5&d)tgL_46TF9<6}8_tcy;eKsA-fPiZexW0*HXfK%7vpC(628
+zM96Hlyi6iY3Q`c2;7dc-L@Q(kT2qMT3A)rZzV><I${%A+9_Cpt!glYP*r`BxVQATh
+zPU&3bqRb&Qozb=P71C<jEt%2)yhl(yL<M&%7!=P3R#`<x-{|cEN($(?Y{L*15c&Oe
+z#Zys2$SrsCyU=s(&xqoOU_v1+gVfvFbY4Qa4iUU@-khslv=@$Ar?i49=Yr!SKT=m+
+zkm!}cKrt~WMNMYgNJMmxJqtRaq#j1jb7HN>lj;+>=J+@`bZDQni{KMzwXVVk+x$Dn
+zUawU+zQ3eWc#gTI4YH9oi$ZG7UgU!nWTxk*zKL<m2N*Q@J?n($9k`u7)1W#PQ-HLT
+z2|*jz=jVgu4*Qn~WL!pqMT!dPWHS}a_YkBbIKyA#vWYU&z>Iza^-Kx#e}n>cRc%UT
+z;_LoQa}-2{BqeI)=Dq$nqq(wihf|02Hlsg>@lIlSuiige{3P;pL<ayQ=i#*Xp?z4y
+z%Su63hBjHcSKj0xBF1TU<_1jqB2^Fucm@TP`#2U;{khF6gTJd9Gp8gXHkt~;hIeD9
+zL_YgOWr##;YJW~S>SoW0%R{=m_vxhx+ZzvL#_wpJZ=8cA$i?Y8kJipDa2{vsXWFoQ
+za-wZ;4$JowN*NYO1~1sdFCObiAV;%s%e-5`dc`0^Groq+kL@(yoi5(5C-NCH4~O=m
+zr90|fjDGB`BKn0X_zZ*fE?a=@Baftu@J%)|q03v3&mXr&_mW+2yP5A??<TJ1eXx$C
+zMx<+hxz#uF$%d5&;Lks||BzekC*lt=%HS=6R5ckLAxYd-*<#ih5|vFGqFdE^vbgU7
+z%f!$L=Rj}x5{2KVoxI@<MuUtPJ_?qxUl`PSRB!7>R}L2}vhP>~2Mq)N6LZ81vQ^J*
+z31p|D!*?<ut3|{e@C$zN0B?Nn+}eISAGHW=Htzn>`J#tB^r}6iR{ps!mFX=kQ$j9W
+ztJbFa69;CWsW}dZGtl31)rf8B@Y#_dU|8FC<We5q7M2U=@C4)BEwczVdsJO1x&2fw
+zCzaaR8+vph<#lA9`V`&Flm(D$-M5vlN|MOG`^dRjhjD~XSMF)bozAEmiM|=ouxBxB
+z@%VE-sfLJO<Iz6Lb?g_k|Fo$N$n(|Uwa}=I>EKCR`tY16<1kLn(mPTy3tr1#g{PeJ
+zLcDLet)4BzidG@Qr>>ZJ;%Kb1?b4NCO+>UHRh?hwW+lh#DPY&r^rQVeKQ+8cv59U(
+zsqnByB&FXwUd7*Q^`2uq+&J6T5i6tNqbKZ2&dxfuliIhq*T3$(0SA8cl6HT<8c+yT
+zFB-go_jbVFi=e9$I{Y9ZC~wmx`)nI&7rRmq9%Q#9An9JRxUDSQEueH%^r0GCrI5$Y
+zPlX~`on5}$XoT9+khvk(qG=^a6=p=!Q&6+WNaK`}rFln;sxfxTdo<}iAOb7IyW56N
+zchD}pBWOAmR=I*1i1$U8+BcTwN_HqoKBk7k8QwLDY4<f(aTd3(I(QN8R<Zv9Ry1s1
+z9%w{{Qp}!XZ-f!m#yYc@6r1~z87!GOEfa}OSZ^yK*sRZz3v?>_i(9a!J0@`^#^%xQ
+zDnZdv;a_x&!PW9(z?%k@1|AQX%Z_jM#dAcf3!5gu;B8?TX?NVPwJv;v^ED;8f)eBK
+z@DCs7grntITantBMlC~i7J#;tw4XPFU#SQnY257PYJmR-@EbXOPg)<&Unl<M<&ymb
+zxsrh?-lr;Ez4!WR4K#-$)@f~T$kkN33;um~@tf>GbFC!oLii`NUw#T30wt4DV9k1r
+z-5XO}fPm#Yr27S6kUW!6B;7k7oFH@1Reo%o9V^>-t#HoeU3wVIc7CY(_uC<&k?|4G
+zEMG<Mc#VEby6{lmjF~J~TK!4KFgu^N0e0}tbzUDw=pJfPl#1&9HIV-+lwDX7pFJj>
+z&Fq}ojxu@yCL9#gLrc@q8yKoF7JBq<s7jsu<23BIOh#XTC3RsMR?H>u5)G7>NsieD
+z0&SjsH!N$m1apRA@JZW>M&<vNX3iH)CS_E5KH^PHKAhl`wjg7e4|jur&i>dbqlRr6
+zc~}ZN<+)^I&SKSWTl5D_(h-Q%%2@e!m1++uWZo}y)y`L(8E<z{`A<9MC`nYY)`dSI
+zTxNnN4%&~gjN37rsT}3w<oywyCo<XlN*Q>iw#FW%7#rdN5m6a)iPg_1Q|uXG2KhyG
+zktdyJzZd+iq;A^e)D+_r8@<}p!$T0E<6UWWjFMJCB%_S8E%SCP`IQkxiNNq)Kwzw>
+zV3#(r9LqpKt1+yL(e7!3MA#$9-#rLf%rOY5RDGfm+va_G2R@c)G<uuXVeW3;ZcJyI
+zsBD5vK)IAmVuwdwMKZUqOlT1N_j;n!P)(5{!JO<?*cJ)MZ0^~Xkq69%uRXG#;dOj=
+zti>(8JKweWB5+2L;lM&*Id7Ka(^zFaaa7(k4HBWyEx8P8XVXibfrtHepXA3;-RA%b
+z_P=tDro<1v!hIzN%98+7g+3t3)Q2gU_xx^YmoKfh#ro_r`_3*`o!@8@WvC=ELuGLb
+z`?@MBXvM96Zc{ksLLNC)g<}qSh21f%E7;U1Vg<v1Z+yO0a-x4s*`tj3+E$9XHyL1N
+zCqREGt^cLm3STkVRcDwvS&kT?=OlR?Iq)famx-V3&VB=@ZpLd&Kx5$9-!MBG2d*BT
+z(5PT(xx8P@vuGNVxUsS>v2{Ua)plK{$GsMd-Hi02Vy57xX~8<UN62f!Z0?+zbF7C;
+zqGWYqeiz*JoK)+h7RP{KVkXHowoUXS{EaPPkgCTaTSBS?1=0v=v1tY&nVPI^b=M8!
+z$_?v!Jm|rGksyMv@`lrbF>~wr`)Xw&8X^a=IrUnhQQ_)!Ew5>{o59mX&Q@Tq<ImVT
+zhkIpr^(83u=k%+>>JZglN9Z;)aH#s~bgcM59zJ>2<(8#LJqO6g=&h?`$nv0<Ad@HE
+zFRexVz|B2^9y<$iIz+BfTMkcGJn3|+M{7YmMx^w$WdV|p#0Q<x8T%(mh~$M`(pK@l
+zx&P|Y^k-6iGxFHxDNFd)*JQnnV!<ZsGWfL2oBwz3O2*O!;q@N^*#a(X7s)vQ436xN
+z#T|iqw9z)er<&7yqb@Gd;!WaviM&5qGfL2lDL1a_ou4gryq&0JdAEcK=@TV8<IclA
+z%ocuH4SP}1C`;I!?=E`&CAXC=?oVe+48FkW3*+`bhN-e)%2n@(0h@nYj4WB_nk>Oz
+zTZ7La>B{<t>YD?WhX<j%1H$W8=BlRnK;H7y`f&5;i}W6u3Z(ijdx^IOw!hNnJrQpE
+z`IC18I_@~ph2V$`vGdO&t6BzfmD268m)73&h0>S`PiT)A$Rj>-!C%gQ)@-WrIBo<i
+zoX!*U_q!8hg*p_s8I(IjUd4m0+2grgf(kWHj7&mA(N82gdYAWxdIT?>0beW5X$GW_
+zHlD^oADBSnT^EdBhSn5R+`=Ix+}kUVa&EXpWNWbcIE*g&vsc)6qeE=rIU6A6yZI-x
+z`ZATQ7_&>xdf?YNc<?$h7{5T%_|d~I*aFF^690zm8D%&%n--s`Z$Hs7(gZ@<FyuFG
+zV`D^_3W|-z*OCjM**-vf>W7t^suf{DlDLU1`ywpD0i~u&4^$MP<G!Xuv#mkSe?|nT
+zV$xm(^>AQrUM?9^QVd}%19F3*+`uhP+Q4&olo>0bmL43t?*{eLYp-GPpiVeRE(|qh
+zh(J*YeV2&Drt5L68l-2<AcKU&iS;|x1zaDR8KeVDTo4|N0)dWqa*ZxhU@Ib)!IIjk
+z1<=UsrqVV94pMyABHga|kzh<b>y_(_Q#9ZSp<1FGR+zA-@Kp4f)&3f^-lo+~AAuS4
+zW}_;>>_kVX+9t{#-A!-aP`c&~KfmA~5^c^5PNK3YPZ5a)$Gn)6(JasfdYyHHc^}&E
+zJ&f=<)d+z+yv#GJR^T92ZZKB-dO#&0fHLb0ao%{p+8+WLZFpcu4GjvD?~LT<`RhCF
+zZ=$j;7eye(1gQ&yna%>c_Us33-e-S@hs)cmY2teX!oz4E*q;`ol7!Vp5R;rM;_;b?
+ziD30WBa4-$#l@RTGH)dBBk6IPl+#ht!5@*6>5Az&hWD6z5nXPIDA)XJBA^yj%;O2a
+zEdS%9qdv$#Je~cloi2yV9lafV>P6@CPy|Nes51`>MgiJIMUa6yIot3~tU9I<`!gqU
+zaxuRQx}3}tybHvSPb{kPjWY$o&)shGD8wx^ro^PdPj;=uBuFBG#vFXLa>w(w4OWx1
+z$-txOwIO4TGopR>?cDk?>$#VdDmaeUz9%PtWfx2NbE^+Q7Qk(C#AF&M{M#U?elOK>
+zFC%<^8{z|ICO3IL-jeQL`as$hj&gK=sF22Q8u4!);a+>lG+meTP*g~uEq*3?oz%0w
+zv=SeoxefE+Z70=ZAk)&}_EqlavkgO&0qULvIQKE)$%eF*yhdsfN3PinLfXWa{-{BA
+zS#@!?0sKDBw4?>MjqM(vpK|!a?pIBjL?r2i2ranKr4626N`F2HT+)U^V4j-Akh$Tc
+zKH^Y$eGA*ddHWS_qmEq`O&&U`=mp+Go=6+Bh#?OaNf9X`bEuk1N4VETKT#Qhlr@h^
+z$7cZrcR2+IggbCuy75^|Z@lBy^>yy^fzap}RrEYJYL*KePTY+{qrwQJAnk|xIisix
+zisk6oXXRaRZyS>qWr?f+lQdMgfa2_%oR>S^zruxuN%i)>aCQ%8Ue>hkmnzq!WN!!V
+zUufdhX~s4~+ToGGjr$Xi5?)h2eAAwvc^d3D7-)@2If(wv6iyM3nkUT{xaWn;UR8gv
+z(rr0Jc0Qrra#J8gS6Wfq@N03i@L_#u5<1ai6TtTe@^G>8FZr+YVPA$*r2;DeG7YnE
+z+dAnQBF<C^-YK8)Z|2&Kaeq}{vZIzB$TJ7(Yk!Ig?YOydTcc>V<i!#h_Iw}yP~qjn
+z315g@$Sj>N4xbBbRwX_CniXj$bqCa6n;;CC$-(u8TgfEZ+)0jv;+9?ytIG%}93Yq^
+z{dra75+5$RnBvv#Eg#gk{>lOa!9c2W%W6R%^=qpAbPxs+@o{D)qACXc5W{^NRWWny
+z2uF!c+m@j2Uc9(0GbINs@AHUGaj&jWHca)k+<!rP`_q8Tp*0&?yWt26TTVSZgnTM;
+z_A3_}RVY|4?U3YDdk{=GPP>!M=lHTvr?O+gyQD|!GECBrLunPV%3`?uIcHoNgQN(1
+zJF4^xR>;DVsJgxDPTd8siL3pY_31vClI^?`wBqZ{<*^A8=)C38S0GrISJp%O!#|QB
+zXpYISG~x)xo)k*M$-K8Zt2f1LC{hFn$-zq#Q(1%h1#@t7Cuu3++RhV5Cx1DGWf>cp
+zgcXy`0{}~(2=&pV>%<LrSDX{pzj91|@Q^Q6CMvAKmVWM3k#XAa`+WY}4ESMN8ZXf>
+zF`eNKF?J8K8;3kYPssV#kj>ojAY>gMLaeNBZv`OLFe#eREnn$579K{AU)f`kk$-~T
+zqqo;S3RSQI;fncct-(*x3Fb2?f->yk<#?hE>ttub-LOG;Sh`>+fHdGrbzKNg6gUK{
+z!UHMNsPXM_)15U70_m?7Tl3}!$y%R!8MHv;z@rs8>UaE10nAHVt%N<U!;p8@u`QGk
+zF$nQ#uzhzU`cium9)cgEA9;QB_g`l_AS%Sk#!rP|55MePQoV}&nXI023n^Gj=hd7@
+zq>s<bdVTC)q!m2_s0pfnq5PPrhq^o+44U-EWrBu7@cX==7-oZO?g{t!n%n8%$(!D!
+zuq<HI0aUvd*z96zGx5d0yvpp^FgKrws<<>A&)btf7BPO>&m&3V`!KtMNWT9yg8SFT
+zzn5=84$gU-cExIkm$$YW4`5+iHtJ6T?Ss^<OO!RbwXt%ceil|xt5QGnUnYq$6ivr{
+z9y04nqI1wlwE5+CBtUB1r;K1ftOCTI22y{-C%!r9;+w#WF{j;(@ucx?p*enGF0P@R
+zAW~g2S!3Dch;s-P92=xB@gE3>)|=5CD8qj1C1}0d0Mq9$>1JW_(-Q}-e~I#G>B!xn
+zn5`FAm=vynl*H)H(sQE505nUP+en)#7w%2cIV&~8C6OW=m($GrFY)?0c(I<I1t%E>
+zw>yj%*a3${$sSJJ!s^VXMAA=+Y-C8IbM}sOyx3eQ2-GICc>)lg@h>#e+v8`g^>~{W
+z7d8MaTC&yE9S^b{269H<MOOq!x*f{!dBPqJ$@&O6?~&)^P+cqx@!@5fg{_iA+yQ_k
+zAyMc&cD4TY{GU@}F<%E+g=~Y0=r6<V0jx>+ljM;uOL)t%!~{)elv@28QCOyol<LwD
+za(m<;Yl^QKR6<|ZK7izI4QFmFOYWVJ+lBS}WykA!;c?kfA>n0}aa3Pk_S_5yl}SBO
+z(glin@{bbp@aFM#I?uLq8uWHHhS)i(*q*|l6l=e1acar7!@obzGH<vyL;Hl<d9xfv
+zFW+*^6B-Nx4!}KZ2PZ7RP=i&C(jj^nH&Nd%jk>|CT(y*-+w}X;uAk~$<`3C0ndHAy
+z#)nLuMW3yGxM*UzMj#D_x(6SR4yyt53Sy5CPueN!d_?~Yt&lD`p@k@6?f6+og-Prj
+z3Lj2XBQ8tOO4O>~C$r?U4<(gp2+Y5|Z+7Z>tL}P9+2!uBwoAIF#8fphdOJ3NT`kmA
+zo;J7~jF!pSrv1U`8ZCD(%3l!cJs?;oL5NqKCNYK&vgdk`-A+8rae?TrvVxL?)^ssI
+zsmT^wHXe&+udb|=eJxOZhGSx#`IEk;dK@lGGt&l=R~Qg!f59nbjorx(shi|#w$SNL
+zQtCdV`?Oc(%EK1erDWivsX{AgL8a5Gt(Fdaqdm!@S(UtxVB9vh-tICL@pvc-h|sp@
+z_N;OHM1Vo&SGzV++#EaR4Fq*^no@A{msqfnv<GmF{WEjxTYDJqUMcSK#c!cn0JpHl
+z*8lxA&pkEiH9wb={Dm0g=N@=4aguYMQ9aRxoX2`nOiUD#QV(5MK&%k>R{>SCgPm(9
+zJ*~@3QZ@_nHNckS4&3fc#4`mCpqC_nHv-$TS!A5j=pb6x12)0?lY>#0vwT_+N+s2_
+z|1HN)xpd3foz7Ht8o~lC*FM0;<;)3|^eBJ3dkueYp&%*9TJ&n`UX)H>+W08?Xw`k|
+z1gQWbXPPv=<%<3hYm;VGECO<5v)n~KZ8)S;a)n8_BY1Y%?!jk_EcJ<ea(6L3vtY5C
+zOs|KH+G!h$5yUGoQcxf`#fZ9LN0loS@$f3}>oxria4ca0+}{L~0!RM2KTKbXl$ST4
+zejv|*WV$%<(Q$fu7NCOnZa_@)w)D{+0LN6FR>M$-I2T}Gw(Fp#=kII7$ANK6-jn={
+zpljYBXaI&!ku_)TIHB{O^48A?R~?olp+^+LR8Mdr7#!DXsGK=%s%2gO^20U$`3PUI
+zvH^?JJ>~7DMP;X_;Zt%PUWbm8cl(I2v;9PZ0O713m0hzH&V;w%W*)?wG%GQ-<Ot}@
+zQJ`IcEnS&=XBJ0R!OH0%$H*;iLEO`7vsRTu^Eb}`OIh}skhFp|(#4}5ZKEmjDDzwZ
+zLxM)ZpYojZq34hp0h)w~<4*ZY#mVqE#mg+@nKaZ6#4CXO<go~9??9lQP$ZnTc7D(?
+z?k1+L@C`E6+msmMB;yu;_E*3s7JgSh$U*q^-^)VE7>rG)-QCpM8w>bj^Ne~RJeLpU
+zcCS0^yWe#ZRgEv^chVgIhN`ldW7Tl#ozJ-))nl>P|E^+szz}01^MS3lxR32ARz3Y<
+z5oISb{f7~*48(Ig8J?r72aY6DTr+}@WLqdao2*q2<rG|=bw0<krfZ}<N%sA}3BK`E
+zjW^k`wV_SJID%!pyzEi+2`E1<Jqzr+__nd`q`P94+vXJ6U8G?j2Ccl5Rps{H9AJjx
+zsh9(W;4Y_Id}Su=NI-!nQZEngoBwdMhtg3a)E5T1roaQN$8cVx>%8!9ffVkh9V45d
+z375y0o!iO=!UoA|B0#1@5`}Qgcavt5;p9~Augp$+k$L4x8SGFX6`D?JeIc?Jqy<VP
+zqdbyJ%fwHj(cXxu`|fObdfb1*jL|w}!=M2fI@y($Z*x~$&vlpX4x!49%CYHCoj|$<
+z8o1dq-@fTlv9BB>T`H;qp3dsj7ZrV2-+~oxC!fbIktuoGL9B1Wn2Bk2={RiO5X{;{
+zyn|453wpu+&M+lHH^*l?GPdCJ_dGG=9@8uASS%+)n+n*$hyz7mUL>pK(<B#558_A~
+zi(#(H{?$Q!(hs=x-ZjVSLw1M8U$L5Vr@v9D-$1<yf{uy$@q2a%lFmj~R&g5^ni@(s
+z!WN34!uc#*aB}Hc&?6R~hsBGfomn4JCUwF$e;NZ`)~%-8bv`tw+ccC2wr(>?QZS;Q
+z)?NihlzNMITk*~f;rBvcsrC4h%xOo(H`MoE$iZM}a7Td5I>DrwV48eQ&RWa`qE{&V
+zpHdnrxiYj^EWcpbb$j0~!w1VVV+MHMU?w<9RKw&CwER01r?Q1Mw;i1ZWoomDfPT^A
+z#-r64PD2NQ8$#5Obnz*Cm@;21&RrDXuI|x-hS)TxWU?)F<RCV3lTBSH@}c0PPG#%z
+zz)u&HE6W|XoE)6(#^e{c9v;|-4cC6>Nq0Zy82nsd0`M$7cFKM6x=H15Lu*<#g=43c
+zx0ny#AW0OP)d?pf<q1N?Mdqwj2eE3ORI1%C1es=Y#qeIUarvFb(0o(8KZLzfbD7Xu
+zhevjDP&Gi{xdP<Nq|Gy?=9=$?3^TfsWFw#hmn+Ep=sihdicHJv@oGZm>S67XN0b&7
+zXs^~z()f9?&B0EdvNi=m_FOC7Ai=d@iyf>kW<Wu2Pl(_qA52)2p5+d?i=mFz^Ng0R
+zE_we9msFw+FB))B#lx3!hS{2AuTBD3*0u~P&I-icK;<8>NNUE=YG?`uhfu}E8c%mf
+zkoR*1n@M3NK-KFp3l80^V2Ruz*~&VT>YPUl?BcQ_O?Q0DYM9eLmKi8sQ_^PCtPPF6
+z-G>o)7lIwUcop;iT}(X+iobLoxu}dLVI`d{_%;WEdmAt%At9Z%0A2R8Lhb~SW$7^W
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/boards/ebyte/eora_hub_900tb/doc/index.rst b/boards/ebyte/eora_hub_900tb/doc/index.rst
+new file mode 100644
+index 0000000000000..17bfee86a6b42
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/doc/index.rst
+@@ -0,0 +1,82 @@
++.. zephyr:board:: eora_hub_900tb
++
++Overview
++********
++
++EoRa-HUB-900TB is a LR1121 development board designed and produced by Ebyte.
++The board is equipped with an Espressif ESP32S3 SoC with 4MB of flash and 2MB of PSRAM,
++a 0.96" PMOLED display, a LTC4054ES5 Lithium-Ion battery charger, a CH340 USB to UART adapter, and
++an abundance of free pins broken out to an header.
++EoRa-HUB-900TB features a Ebyte E80-900M2213S module with a Semtech LR1121 modem that is configured
++for High Frequency LoRa bands (868MHz, 915MHz, etc) and the 2.4GHz LoRa band.
++
++Hardware
++********
++
++EoRa-HUB-900TB provides the following hardware components:
++
++- ESP32S3 H4R2 SoC
++
++- Two LEDs:
++
++   - Blue User LED, Charger / ADC Enable LED
++
++- Two Buttons:
++
++   - Reset Button (RST), Bootsel Button (PRG)
++
++- CH340 USB to UART adapter.
++
++- LTC4054ES5 Lithium-Ion Battery charger.
++
++- SSD1306 0.96" PMOLED Display with white phosphor.
++
++- E80-900M2213S Module, featuring semtech LR1121, configured for 850-930 MHz and 2.4GHz LoRa.
++
++More information about EoRa-HUB-900TB can be found here:
++
++- `EoRa-HUB-900TB Page`_
++- `EoRa-HUB-900TB Schematic`_
++- `E80-900M2213S Page`_
++
++.. include:: ../../../espressif/common/soc-esp32s3-features.rst
++   :start-after: espressif-soc-esp32s3-features
++
++Supported Features
++==================
++
++.. zephyr:board-supported-hw::
++
++System Requirements
++*******************
++
++.. include:: ../../../espressif/common/system-requirements.rst
++   :start-after: espressif-system-requirements
++
++Programming and Debugging
++*************************
++
++.. zephyr:board-supported-runners::
++
++.. include:: ../../../espressif/common/building-flashing.rst
++   :start-after: espressif-building-flashing
++
++Remarks
++*******
++
++The USB to UART Adapter mounted on the board does not allow communication as one would expect,
++an external adapter is recommended to allow communication with the onboard SoC beside flashing.
++
++References
++**********
++
++.. target-notes::
++
++.. _EoRa-HUB-900TB Page:
++   https://www.cdebyte.com/products/EoRa-HUB-900TB/
++
++.. _EoRa-HUB-900TB Schematic:
++   https://www.cdebyte.com/pdf-down.aspx?id=3738
++
++.. _E80-900M2213S Page:
++   https://www.cdebyte.com/products/E80-900M2213S/
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb-pinctrl.dtsi b/boards/ebyte/eora_hub_900tb/eora_hub_900tb-pinctrl.dtsi
+new file mode 100644
+index 0000000000000..6fd15f315fb0a
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb-pinctrl.dtsi
+@@ -0,0 +1,48 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/dt-bindings/pinctrl/esp32s3-pinctrl.h>
++
++&pinctrl {
++	uart0_default: uart0_default {
++		group1 {
++			pinmux = <UART0_TX_GPIO43>;
++			output-high;
++		};
++
++		group2 {
++			pinmux = <UART0_RX_GPIO44>;
++			bias-pull-up;
++		};
++	};
++
++	i2c0_default: i2c0_default {
++		group1 {
++			pinmux = <I2C0_SDA_GPIO18>,
++				 <I2C0_SCL_GPIO17>;
++			drive-open-drain;
++		};
++	};
++
++	spim2_default: spim2_default {
++		group1 {
++			pinmux = <SPIM2_MISO_GPIO11>,
++				 <SPIM2_SCLK_GPIO9>;
++		};
++
++		group2 {
++			pinmux = <SPIM2_MOSI_GPIO10>;
++			output-low;
++		};
++	};
++
++	ledc0_default: ledc0_default {
++		group1 {
++			pinmux = <LEDC_CH0_GPIO35>;
++			output-enable;
++		};
++	};
++};
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.dts b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.dts
+new file mode 100644
+index 0000000000000..64f8132e56663
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.dts
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (c) 2023 Espressif Systems (Shanghai) Co., Ltd.
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++/dts-v1/;
++
++#include <espressif/esp32s3/esp32s3_appcpu.dtsi>
++#include <espressif/partitions_0x0_amp_4M.dtsi>
++
++/ {
++	model = "Ebyte EoRa-HUB-900TB Module Test Kit APPCPU";
++	compatible = "espressif,esp32s3";
++
++	chosen {
++		zephyr,sram = &sram1;
++		zephyr,ipc_shm = &shm0;
++		zephyr,ipc = &ipm0;
++		zephyr,flash = &flash0;
++		zephyr,code-partition = &slot0_appcpu_partition;
++	};
++};
++
++&flash0 {
++	reg = <0x0 DT_SIZE_M(4)>;
++	ranges = <0x0 0x0 DT_SIZE_M(4)>;
++};
++
++&ipm0 {
++	status = "okay";
++};
++
++&trng0 {
++	status = "okay";
++};
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.yaml b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.yaml
+new file mode 100644
+index 0000000000000..3cc7dc9f71d33
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu.yaml
+@@ -0,0 +1,27 @@
++identifier: eora_hub_900tb/esp32s3/appcpu
++name: Ebyte EoRa-HUB-900TB Module Test Kit APPCPU
++type: mcu
++arch: xtensa
++toolchain:
++  - zephyr
++supported:
++  - uart
++testing:
++  ignore_tags:
++    - net
++    - bluetooth
++    - flash
++    - cpp
++    - posix
++    - watchdog
++    - logging
++    - kernel
++    - pm
++    - gpio
++    - crypto
++    - eeprom
++    - heap
++    - cmsis_rtos
++    - jwt
++    - zdsp
++vendor: ebyte
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu_defconfig b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu_defconfig
+new file mode 100644
+index 0000000000000..48546641cadd6
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_appcpu_defconfig
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: Apache-2.0
++
++CONFIG_CLOCK_CONTROL=y
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.dts b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.dts
+new file mode 100644
+index 0000000000000..5b312f42524a5
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.dts
+@@ -0,0 +1,222 @@
++/*
++ * Copyright (c) 2026 MASSDRIVER EI (massdriver.space)
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++/dts-v1/;
++
++#include <espressif/esp32s3/esp32s3_common.dtsi>
++#include <zephyr/dt-bindings/pwm/pwm.h>
++#include <zephyr/dt-bindings/input/input-event-codes.h>
++#include <espressif/partitions_0x0_amp_4M.dtsi>
++#include "eora_hub_900tb-pinctrl.dtsi"
++
++/ {
++	model = "Ebyte EoRa-HUB-900TB Module Test Kit PROCPU";
++	compatible = "espressif,esp32s3";
++
++	aliases {
++		led0 = &led0;
++		pwm-0 = &ledc0;
++		pwm-led0 = &pwm_led_blue;
++		uart-0 = &uart0;
++		uart-1 = &uart1;
++		i2c-0 = &i2c0;
++		lora0 = &lora0;
++		sw0 = &button0;
++		watchdog0 = &wdt0;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led0: led {
++			gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
++			label = "Blue LED";
++		};
++	};
++
++	pwmleds {
++		compatible = "pwm-leds";
++
++		pwm_led_blue: pwm_led_gpio0_35 {
++			label = "Blue PWM LED";
++			pwms = <&ledc0 0 PWM_MSEC(10) PWM_POLARITY_NORMAL>;
++		};
++	};
++
++	buttons {
++		compatible = "gpio-keys";
++
++		button0: button_0 {
++			gpios = <&gpio0 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
++			label = "USER Key";
++			zephyr,code = <INPUT_KEY_0>;
++		};
++	};
++
++	vbatt {
++		compatible = "voltage-divider";
++		io-channels = <&adc1 0>;
++		output-ohms = <100000>;
++		full-ohms = <(100000 + 390000)>;
++		power-domains = <&adc_ctrl>;
++	};
++
++	vext_ctrl: vext_ctrl {
++		compatible = "power-domain-gpio";
++		enable-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>;
++		#power-domain-cells = <0>;
++		label = "LoRa and Display Regulator";
++	};
++
++	/* This should be defaulted to off when possible if POWER_DOMAIN is enabled */
++	adc_ctrl: adc_ctrl {
++		compatible = "power-domain-gpio";
++		enable-gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
++		#power-domain-cells = <0>;
++		label = "ADC Control";
++	};
++
++	chosen {
++		zephyr,sram = &sram1;
++		zephyr,console = &uart0;
++		zephyr,shell-uart = &uart0;
++		zephyr,flash = &flash0;
++		zephyr,code-partition = &slot0_partition;
++		zephyr,bt-hci = &esp32_bt_hci;
++		zephyr,display = &ssd1306_128x64;
++	};
++};
++
++/* 2MB psram */
++&psram0 {
++	size = <DT_SIZE_M(2)>;
++};
++
++/* 4MB flash */
++&flash0 {
++	reg = <0x0 DT_SIZE_M(4)>;
++	ranges = <0x0 0x0 DT_SIZE_M(4)>;
++};
++
++&adc1 {
++	status = "okay";
++};
++
++&uart0 {
++	status = "okay";
++	current-speed = <115200>;
++	pinctrl-0 = <&uart0_default>;
++	pinctrl-names = "default";
++};
++
++&gpio0 {
++	status = "okay";
++};
++
++&gpio1 {
++	status = "okay";
++};
++
++&ledc0 {
++	pinctrl-0 = <&ledc0_default>;
++	pinctrl-names = "default";
++	status = "okay";
++	#address-cells = <1>;
++	#size-cells = <0>;
++
++	channel0@0 {
++		reg = <0x0>;
++		timer = <0>;
++	};
++};
++
++&i2c0 {
++	status = "okay";
++	clock-frequency = <I2C_BITRATE_FAST>;
++	pinctrl-0 = <&i2c0_default>;
++	pinctrl-names = "default";
++
++	ssd1306_128x64: display-controller@3c {
++		compatible = "solomon,ssd1306";
++		reg = <0x3c>;
++		width = <128>;
++		height = <64>;
++		segment-offset = <0>;
++		page-offset = <0>;
++		display-offset = <0>;
++		multiplex-ratio = <63>;
++		segment-remap;
++		com-invdir;
++		inversion-on;
++		prechargep = <0x22>;
++		reset-gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
++		power-domains = <&vext_ctrl>;
++	};
++};
++
++&spi2 {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++	pinctrl-0 = <&spim2_default>;
++	pinctrl-names = "default";
++
++	cs-gpios = <&gpio0 8 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
++
++	lora0: lora@0 {
++		compatible = "semtech,lr1121";
++		status = "okay";
++		reg = <0>;
++		spi-max-frequency = <1000000>;
++		reset-gpios = <&gpio0 12 (GPIO_OPEN_DRAIN | GPIO_ACTIVE_LOW)>;
++		busy-gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>;
++		irq-gpios = <&gpio0 14 GPIO_ACTIVE_HIGH>;
++		lf-clk = "XTAL";
++		rfsw-enable = <0x07>;
++		rfsw-standby = <0x00>;
++		rfsw-rx = <0x02>;
++		rfsw-tx = <0x03>;
++		rfsw-tx-hp = <0x01>;
++		rfsw-tx-hf = <0x00>;
++		rfsw-gnss = <0x04>;
++		rfsw-wifi = <0x00>;
++		tcxo-voltage = <1800>;
++		use-dcdc;
++		rx-boosted;
++		power-domains = <&vext_ctrl>;
++	};
++};
++
++&timer0 {
++	status = "okay";
++};
++
++&timer1 {
++	status = "okay";
++};
++
++&timer2 {
++	status = "okay";
++};
++
++&timer3 {
++	status = "okay";
++};
++
++&wdt0 {
++	status = "okay";
++};
++
++&trng0 {
++	status = "okay";
++};
++
++&esp32_bt_hci {
++	status = "okay";
++};
++
++&wifi {
++	status = "okay";
++};
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.yaml b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.yaml
+new file mode 100644
+index 0000000000000..05ad6d51557eb
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu.yaml
+@@ -0,0 +1,21 @@
++identifier: eora_hub_900tb/esp32s3/procpu
++name: Ebyte EoRa-HUB-900TB Module Test Kit PROCPU
++type: mcu
++arch: xtensa
++toolchain:
++  - zephyr
++supported:
++  - gpio
++  - uart
++  - i2c
++  - spi
++  - can
++  - counter
++  - watchdog
++  - entropy
++  - pwm
++  - dma
++  - lora
++  - nvs
++  - display
++vendor: ebyte
+diff --git a/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu_defconfig b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu_defconfig
+new file mode 100644
+index 0000000000000..16509c0150949
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/eora_hub_900tb_procpu_defconfig
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0
++
++CONFIG_CLOCK_CONTROL=y
++CONFIG_CONSOLE=y
++CONFIG_GPIO=y
++CONFIG_SERIAL=y
++CONFIG_UART_CONSOLE=y
+diff --git a/boards/ebyte/eora_hub_900tb/support/openocd.cfg b/boards/ebyte/eora_hub_900tb/support/openocd.cfg
+new file mode 100644
+index 0000000000000..b45e13c53d015
+--- /dev/null
++++ b/boards/ebyte/eora_hub_900tb/support/openocd.cfg
+@@ -0,0 +1,7 @@
++set ESP_RTOS Zephyr
++set ESP_ONLYCPU 1
++
++# Source the JTAG interface configuration file
++source [find interface/esp_usb_jtag.cfg]
++# Source the ESP32-S3 configuration file
++source [find target/esp32s3.cfg]

@@ -1,17 +1,19 @@
-# This file is provided so that the application can be compiled using Twister,
-# the Zephyr testing tool. In this file, multiple combinations can be specified,
-# so that you can easily test all of them locally or in CI.
 sample:
-  description: Example application
-  name: example-application
+  description: LR1120 nRF9151 DK LoRa native-driver demo
+  name: lr1120-lora-native-demo
 common:
-  sysbuild: true
   build_only: true
-  integration_platforms:
-    - custom_plank
-    - nrf54l15dk/nrf54l15/cpuapp
+  platform_allow:
+    - nrf9151dk/nrf9151
 tests:
-  app.default: {}
-  app.debug:
-    extra_overlay_confs:
-      - debug.conf
+  app.lr1120_tx:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=boards/nrf9151dk_nrf9151_lr1120.overlay
+  app.sx1262_rx:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=boards/nrf9151dk_nrf9151_sx1262.overlay
+      - EXTRA_CONF_FILE=rx.conf
+  app.lr1120_gnss:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=boards/nrf9151dk_nrf9151_lr1120.overlay
+      - EXTRA_CONF_FILE=gnss.conf
