@@ -150,8 +150,8 @@ FULL_ALMANAC_BIN=/path/to/lr1120_full_almanac.bin \
 Defaults:
 
 ```text
-LR1120_JLINK_SERIAL=001051228545
-LR1120_SERIAL_PORT=/dev/serial/by-id/usb-SEGGER_J-Link_001051228545-if00
+LR1120_JLINK_SERIAL=<jlink-serial>
+LR1120_SERIAL_PORT=<uart-device>
 SCAN_PERIOD_S=300
 CAPTURE_SECONDS=3600
 ```

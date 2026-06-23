@@ -1,82 +1,49 @@
 # LR1120 Native Driver Demo
 
-This workspace demo targets two nRF9151 DK setups:
+This repository contains a Zephyr/NCS sample application for exercising
+Semtech LoRa radios through Zephyr native drivers on nRF9151 DK hardware.
 
-- LR1120 native-driver board: J-Link `001051228545`
-- SX1262 native-driver board: J-Link `001052082834`
+The application includes:
 
-The LR1120 path uses Zephyr's native LR11xx driver plus local west patches. The
-important patch is:
+- LR1120 transmitter support using the native LR11xx driver.
+- SX1262 receiver support using the native SX126x driver.
+- Board overlays for nRF9151 DK Arduino-header radio wiring.
+- West patches for the LR11xx native-driver work used by the sample.
+
+The exact SDK installation path, toolchain path, board serial numbers, and
+UART device names are intentionally not documented here. Configure those in
+your local environment or pass them through your own build and flash workflow.
+
+## App variants
+
+Build the LR1120 transmitter with:
+
+```bash
+west build -b nrf9151dk/nrf9151 app -- \
+  -DDTC_OVERLAY_FILE=boards/nrf9151dk_nrf9151_lr1120.overlay
+```
+
+Build the SX1262 receiver with:
+
+```bash
+west build -b nrf9151dk/nrf9151 app -- \
+  -DEXTRA_CONF_FILE=rx.conf \
+  -DDTC_OVERLAY_FILE=boards/nrf9151dk_nrf9151_sx1262.overlay
+```
+
+## West patches
+
+Patch metadata lives in:
 
 ```text
-zephyr/patches/drivers-lora-lr11xx-Add-LR1120-raw-GNSS-geolocation-support.patch
+zephyr/patches.yml
 ```
 
-It adds an LR11xx raw GNSS/geolocation API and an LR11xx MFD helper so the GNSS
-engine can be modeled as a child function of the shared LR11xx radio parent.
+Local patch files live in:
 
-Refresh the patch after changing the installed Zephyr LR11xx GNSS/MFD files:
-
-```bash
-./zephyr/refresh_lr1120_gnss_patch.sh
+```text
+zephyr/patches/
 ```
 
-## Build environment
-
-Use the installed workspace environment:
-
-```bash
-NCS_SDK_DIR="/opt/ncs/sdks/ncs-main"
-NCS_TOOLCHAINS_DIR="/opt/ncs/toolchains/ncs-v3.2.1"
-
-for sdk_dir in "${NCS_TOOLCHAINS_DIR}"/toolchains/*/opt/zephyr-sdk; do
-    if [ -f "${sdk_dir}/cmake/Zephyr-sdkConfig.cmake" ]; then
-        export ZEPHYR_SDK_INSTALL_DIR="${sdk_dir}"
-        break
-    fi
-done
-
-source "${NCS_SDK_DIR}/.venv/bin/activate"
-source "${NCS_SDK_DIR}/zephyr/zephyr-env.sh"
-```
-
-## LR1120 GNSS
-
-For a one-cycle laptop run:
-
-```bash
-cd app
-./scripts/run_lr1120_gnss_once.sh
-```
-
-For a longer USP-style periodic scan/almanac-update run:
-
-```bash
-cd app
-./scripts/run_lr1120_gnss_periodic.sh
-```
-
-Useful override for an outside/window test:
-
-```bash
-SCAN_PERIOD_S=120 CAPTURE_SECONDS=7200 ./scripts/run_lr1120_gnss_periodic.sh
-```
-
-If the firmware is already flashed and the outside laptop does not have NCS,
-only capture UART:
-
-```bash
-cd app
-CAPTURE_SECONDS=7200 ./scripts/capture_lr1120_gnss_serial_only.sh
-```
-
-If the radio reports `almanac_in_flash_too_old`, run a full-almanac injection
-test with either `TRAXMATE_TOKEN`, `FULL_ALMANAC_FILE`, or `FULL_ALMANAC_BIN`:
-
-```bash
-cd app
-TRAXMATE_TOKEN=... ./scripts/run_lr1120_gnss_full_almanac_once.sh
-```
-
-Details, parser output, service-message hooks, and full-almanac flow are in
-[app/GNSS.md](app/GNSS.md).
+Use `west patch` from an initialized workspace to apply the listed Zephyr
+patches.

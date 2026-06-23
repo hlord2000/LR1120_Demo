@@ -20,8 +20,6 @@ import time
 from typing import Iterable
 
 
-DEFAULT_PORT = "/dev/serial/by-id/usb-SEGGER_J-Link_001051228545-if00"
-
 KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^ \r\n]+)")
 RAW_RE = re.compile(r"LR1120_GNSS_RAW_HEX\s+([0-9a-fA-F]+)")
 TIMING_RE = re.compile(r"LR1120_GNSS_CUMULATIVE_TIMING_HEX\s+([0-9a-fA-F]+)")
@@ -532,7 +530,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--input", type=pathlib.Path, help="parse an existing console log")
-    source.add_argument("--port", default=DEFAULT_PORT, help="serial port to capture")
+    source.add_argument("--port", help="serial port to capture")
     parser.add_argument("--baudrate", type=int, default=115200)
     parser.add_argument("--timeout-s", type=int, default=140)
     parser.add_argument("--output-dir", type=pathlib.Path, default=pathlib.Path("."))
@@ -558,6 +556,8 @@ def main() -> int:
     if args.input:
         lines = args.input.read_text(errors="replace").splitlines()
     else:
+        if args.port is None:
+            parser.error("--port is required unless --input is used")
         lines = list(serial_lines(args.port, args.baudrate, args.timeout_s, args.echo))
 
     record = parse_lines(lines)

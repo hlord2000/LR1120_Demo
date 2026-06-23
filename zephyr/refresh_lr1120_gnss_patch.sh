@@ -6,14 +6,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-ZEPHYR_DIR="${ZEPHYR_DIR:-/opt/ncs/sdks/ncs-main/zephyr}"
-NCS_ZEPHYR_PATCH_DIR="${NCS_ZEPHYR_PATCH_DIR:-/opt/ncs/sdks/ncs-main/nrf/zephyr}"
+ZEPHYR_DIR="${ZEPHYR_DIR:?Set ZEPHYR_DIR to the Zephyr checkout to diff}"
+NCS_ZEPHYR_PATCH_DIR="${NCS_ZEPHYR_PATCH_DIR:-}"
 
 PATCH_NAME="drivers-lora-lr11xx-Add-LR1120-raw-GNSS-geolocation-support.patch"
 PATCH_FILE="${SCRIPT_DIR}/patches/${PATCH_NAME}"
-INSTALLED_PATCH_FILE="${NCS_ZEPHYR_PATCH_DIR}/patches/${PATCH_NAME}"
+INSTALLED_PATCH_FILE="${NCS_ZEPHYR_PATCH_DIR:+${NCS_ZEPHYR_PATCH_DIR}/patches/${PATCH_NAME}}"
 PROJECT_PATCHES_YML="${SCRIPT_DIR}/patches.yml"
-INSTALLED_PATCHES_YML="${NCS_ZEPHYR_PATCH_DIR}/patches.yml"
+INSTALLED_PATCHES_YML="${NCS_ZEPHYR_PATCH_DIR:+${NCS_ZEPHYR_PATCH_DIR}/patches.yml}"
 
 FILES=(
 	drivers/mfd/CMakeLists.txt
@@ -48,7 +48,10 @@ restore_staging() {
 
 trap restore_staging EXIT
 
-mkdir -p "$(dirname "${PATCH_FILE}")" "$(dirname "${INSTALLED_PATCH_FILE}")"
+mkdir -p "$(dirname "${PATCH_FILE}")"
+if [ -n "${INSTALLED_PATCH_FILE}" ]; then
+	mkdir -p "$(dirname "${INSTALLED_PATCH_FILE}")"
+fi
 
 for path in "${FILES[@]}"; do
 	if [ ! -e "${ZEPHYR_DIR}/${path}" ]; then
@@ -89,7 +92,9 @@ for path in "${NEW_FILES[@]}"; do
 	fi
 done
 
-/bin/cp "${PATCH_FILE}" "${INSTALLED_PATCH_FILE}"
+if [ -n "${INSTALLED_PATCH_FILE}" ]; then
+	/bin/cp "${PATCH_FILE}" "${INSTALLED_PATCH_FILE}"
+fi
 
 SHA256="$(
 	/usr/bin/sha256sum "${PATCH_FILE}" | /usr/bin/awk '{print $1}'
@@ -97,7 +102,13 @@ SHA256="$(
 
 /usr/bin/perl -0pi -e \
 	"s/(path: ${PATCH_NAME}\\n  sha256sum: )[0-9a-f]+/\${1}${SHA256}/g" \
-	"${PROJECT_PATCHES_YML}" "${INSTALLED_PATCHES_YML}"
+	"${PROJECT_PATCHES_YML}"
+
+if [ -n "${INSTALLED_PATCHES_YML}" ] && [ -f "${INSTALLED_PATCHES_YML}" ]; then
+	/usr/bin/perl -0pi -e \
+		"s/(path: ${PATCH_NAME}\\n  sha256sum: )[0-9a-f]+/\${1}${SHA256}/g" \
+		"${INSTALLED_PATCHES_YML}"
+fi
 
 echo "Updated ${PATCH_NAME}"
 echo "sha256sum: ${SHA256}"
